@@ -134,7 +134,8 @@ class TaskService(CommonService):
         msg = f"\n{datetime.now().strftime('%H:%M:%S')} Task has been received."
         prog = random.random() / 10.0
         if docs[0]["retry_count"] >= 3:
-            msg = "\nERROR: Task is abandoned after 3 times attempts."
+            msg = f"\n{datetime.now().strftime('%H:%M:%S')} FATAL ERROR: Task is abandoned after {docs[0]['retry_count']} failed attempts. " \
+                  f"Please check worker logs and system resources. You may need to delete failed chunks or re-trigger."
             prog = -1
 
         cls.model.update(
@@ -528,3 +529,49 @@ def queue_dataflow(tenant_id:str, flow_id:str, task_id:str, doc_id:str=CANVAS_DE
         return False, "Can't access Redis. Please check the Redis' status."
 
     return True, ""
+
+
+CUGRAPH_FAKE_DOC_ID = "cugraph_task_x"
+
+
+def queue_cugraph_task(kb_id: str, tenant_id: str, task_type: str, priority: int = 0) -> str:
+    """
+    Queue a cuGraph task (merge or community_report) for processing.
+    
+    Following Ragflow's task pattern: create Task record in DB, push to Redis Stream.
+    
+    Args:
+        kb_id: Knowledge base ID
+        tenant_id: Tenant ID
+        task_type: "merge" or "community_report"
+        priority: Task priority (default 0)
+        
+    Returns:
+        task_id: The created task ID
+    """
+    assert task_type in ["merge", "community_report"], "task_type must be 'merge' or 'community_report'"
+    
+    task_id = get_uuid()
+    
+    task = {
+        "id": task_id,
+        "doc_id": CUGRAPH_FAKE_DOC_ID,
+        "from_page": 100000000,
+        "to_page": 100000000,
+        "task_type": f"cugraph_{task_type}",
+        "priority": priority,
+        "progress_msg": datetime.now().strftime("%H:%M:%S") + f" created cuGraph {task_type} task",
+        "begin_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    
+    bulk_insert_into_db(Task, [task], True)
+    
+    # Add metadata for worker
+    task["kb_id"] = kb_id
+    task["tenant_id"] = tenant_id
+    
+    assert REDIS_CONN.queue_product(
+        settings.get_svr_queue_name(priority), message=task
+    ), "Can't access Redis. Please check the Redis' status."
+    
+    return task_id

@@ -80,7 +80,7 @@ class DocumentService(CommonService):
     @classmethod
     @DB.connection_context()
     def get_list(cls, kb_id, page_number, items_per_page,
-                 orderby, desc, keywords, id, name, suffix=None, run = None, doc_ids=None):
+                 orderby, desc, keywords, id, name, suffix=None, run = None, doc_ids=None, **kwargs):
         fields = cls.get_cls_model_fields()
         docs = cls.model.select(*[*fields, UserCanvas.title]).join(File2Document, on = (File2Document.document_id == cls.model.id))\
             .join(File, on = (File.id == File2Document.file_id))\
@@ -103,6 +103,10 @@ class DocumentService(CommonService):
             docs = docs.where(cls.model.suffix.in_(suffix))
         if run:
             docs = docs.where(cls.model.run.in_(run))
+        if "graph_merge_status" in kwargs and kwargs["graph_merge_status"]:
+             docs = docs.where(cls.model.graph_merge_status.is_null() if kwargs["graph_merge_status"] == "null"  else cls.model.graph_merge_status == kwargs["graph_merge_status"])
+        if "graphrag_status" in kwargs and kwargs["graphrag_status"]:
+             docs = docs.where(cls.model.graphrag_status.is_null() if kwargs["graphrag_status"] == "null"  else cls.model.graphrag_status == kwargs["graphrag_status"])
         if desc:
             docs = docs.order_by(cls.model.getter_by(orderby).desc())
         else:
@@ -170,7 +174,7 @@ class DocumentService(CommonService):
 
     @classmethod
     @DB.connection_context()
-    def get_filter_by_kb_id(cls, kb_id, keywords, run_status, types, suffix):
+    def get_filter_by_kb_id(cls, kb_id, keywords, run_status, types, suffix, **kwargs):
         """
         returns:
         {
@@ -325,6 +329,102 @@ class DocumentService(CommonService):
             res.extend(_temp)
             offset += limit
         return res
+
+    @classmethod
+    @DB.connection_context()
+    def update_graphrag_status(cls, doc_ids: list, status: str):
+        """Update graphrag processing status for documents.
+        
+        Args:
+            doc_ids: List of document IDs to update
+            status: Status value - pending, processing, finished, failed
+        """
+        if not doc_ids:
+            return 0
+        updates = {"graphrag_status": status}
+        if status == "finished":
+            updates["graphrag_processed_at"] = datetime.now()
+        return cls.model.update(**updates).where(cls.model.id.in_(doc_ids)).execute()
+
+    @classmethod
+    @DB.connection_context()
+    def update_raptor_status(cls, doc_ids: list, status: str):
+        """Update raptor processing status for documents.
+        
+        Args:
+            doc_ids: List of document IDs to update
+            status: Status value - pending, processing, finished, failed
+        """
+        if not doc_ids:
+            return 0
+        updates = {"raptor_status": status}
+        if status == "finished":
+            updates["raptor_processed_at"] = datetime.now()
+        return cls.model.update(**updates).where(cls.model.id.in_(doc_ids)).execute()
+
+    @classmethod
+    @DB.connection_context()
+    def update_graph_merge_status(cls, doc_ids: list, status: str):
+        """Update graph_merge processing status for documents.
+        
+        Args:
+           doc_ids: List of document IDs to update
+           status: Status value - pending, processing, finished, failed
+        """
+        if not doc_ids:
+           return 0
+        updates = {"graph_merge_status": status}
+        if status == "finished":
+           updates["graph_merge_processed_at"] = datetime.now()
+        return cls.model.update(**updates).where(cls.model.id.in_(doc_ids)).execute()
+
+    @classmethod
+    @DB.connection_context()
+    def get_docs_for_graphrag(cls, kb_id: str, doc_ids: list = None, force: bool = False):
+        """Get documents for GraphRAG processing.
+        
+        Args:
+            kb_id: Knowledgebase ID
+            doc_ids: Optional list of specific doc IDs to process
+            force: If True, include already processed documents
+            
+        Returns:
+            List of document dicts that need GraphRAG processing
+        """
+        query = cls.model.select().where(cls.model.kb_id == kb_id)
+        if doc_ids:
+            query = query.where(cls.model.id.in_(doc_ids))
+        if not force:
+            # Only get documents not yet processed or failed
+            query = query.where(
+                (cls.model.graphrag_status.is_null()) | 
+                (cls.model.graphrag_status == "failed")
+            )
+        return list(query.dicts())
+
+    @classmethod
+    @DB.connection_context()
+    def get_docs_for_raptor(cls, kb_id: str, doc_ids: list = None, force: bool = False):
+        """Get documents for RAPTOR processing.
+        
+        Args:
+            kb_id: Knowledgebase ID
+            doc_ids: Optional list of specific doc IDs to process
+            force: If True, include already processed documents
+            
+        Returns:
+            List of document dicts that need RAPTOR processing
+        """
+        query = cls.model.select().where(cls.model.kb_id == kb_id)
+        if doc_ids:
+            query = query.where(cls.model.id.in_(doc_ids))
+        if not force:
+            # Only get documents not yet processed or failed
+            query = query.where(
+                (cls.model.raptor_status.is_null()) | 
+                (cls.model.raptor_status == "failed")
+            )
+        return list(query.dicts())
 
     @classmethod
     @DB.connection_context()

@@ -125,6 +125,9 @@ PARALLEL_DEVICES: int = 0
 STORAGE_IMPL_TYPE = os.getenv('STORAGE_IMPL', 'MINIO')
 STORAGE_IMPL = None
 
+from graphrag.cugraph.config import get_config
+OSS_MOUNT_PATH = get_config().oss_mount_path
+
 def get_svr_queue_name(priority: int) -> str:
     if priority == 0:
         return SVR_QUEUE_NAME

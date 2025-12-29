@@ -89,7 +89,8 @@ def load_model(model_dir, nm, device_id: int | None = None):
             target_id = 0 if device_id is None else device_id
             if torch.cuda.is_available() and torch.cuda.device_count() > target_id:
                 return True
-        except Exception:
+        except Exception as e:
+            logging.error(f"torch is not installed correctly, cannot use cuda. Error: {e}")
             return False
         return False
 
@@ -103,21 +104,27 @@ def load_model(model_dir, nm, device_id: int | None = None):
     # Shrink GPU memory after execution
     run_options = ort.RunOptions()
     if cuda_is_available():
-        gpu_mem_limit_mb = int(os.environ.get("OCR_GPU_MEM_LIMIT_MB", "2048"))
-        arena_strategy = os.environ.get("OCR_ARENA_EXTEND_STRATEGY", "kNextPowerOfTwo")
+        gpu_mem_limit_mb = int(os.environ.get("OCR_GPU_MEM_LIMIT_MB", "0"))  # 0 = no limit (use all available)
+        # Use kSameAsRequested to avoid over-allocation, better for memory-constrained environments
+        arena_strategy = os.environ.get("OCR_ARENA_EXTEND_STRATEGY", "kSameAsRequested")
         provider_device_id = 0 if device_id is None else device_id
         cuda_provider_options = {
-            "device_id": provider_device_id, # Use specific GPU
-            "gpu_mem_limit": max(gpu_mem_limit_mb, 0) * 1024 * 1024,
+            "device_id": provider_device_id,  # Use specific GPU
             "arena_extend_strategy": arena_strategy,  # gpu memory allocation strategy
+            "do_copy_in_default_stream": True,  # Sync memory operations for stability
         }
+        # Only set gpu_mem_limit if explicitly configured (0 = unlimited)
+        if gpu_mem_limit_mb > 0:
+            cuda_provider_options["gpu_mem_limit"] = gpu_mem_limit_mb * 1024 * 1024
         sess = ort.InferenceSession(
             model_file_path,
             options=options,
             providers=['CUDAExecutionProvider'],
             provider_options=[cuda_provider_options]
             )
-        logging.info(f"load_model {model_file_path} uses GPU (device {provider_device_id}, gpu_mem_limit={cuda_provider_options['gpu_mem_limit']}, arena_strategy={arena_strategy})")
+        # Enable GPU memory arena shrinkage after execution
+        run_options.add_run_config_entry("memory.enable_memory_arena_shrinkage", "gpu:0")
+        logging.info(f"load_model {model_file_path} uses GPU (device {provider_device_id}, gpu_mem_limit={gpu_mem_limit_mb}MB, arena_strategy={arena_strategy})")
     else:
         sess = ort.InferenceSession(
             model_file_path,
@@ -355,10 +362,18 @@ class TextRecognizer:
 
     def close(self):
         # close session and release manually
-        logging.info('Close text recognizer.')
+        try:
+            if logging:
+                logging.info('Close text recognizer.')
+        except:
+            pass
         if hasattr(self, "predictor"):
             del self.predictor
-        gc.collect()
+        try:
+            if gc:
+                gc.collect()
+        except:
+            pass
 
     def __call__(self, img_list):
         img_num = len(img_list)
@@ -495,10 +510,18 @@ class TextDetector:
         return dt_boxes
 
     def close(self):
-        logging.info("Close text detector.")
+        try:
+            if logging:
+                logging.info("Close text detector.")
+        except:
+            pass
         if hasattr(self, "predictor"):
             del self.predictor
-        gc.collect()
+        try:
+            if gc:
+                gc.collect()
+        except:
+            pass
 
     def __call__(self, img):
         ori_im = img.copy()

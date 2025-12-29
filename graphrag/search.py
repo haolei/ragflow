@@ -42,6 +42,21 @@ class KGSearch(Dealer):
         set_llm_cache(llm_bdl.llm_name, system, response, history, gen_conf)
         return response
 
+    def _get_active_community_version(self, kb_ids: list) -> int | None:
+        """Get the active community report version for the given knowledge bases."""
+        try:
+            from api.db.db_models import CommunityReportVersion
+            # Get the first kb_id's active version (assume all kbs share version)
+            if kb_ids:
+                version = CommunityReportVersion.select().where(
+                    CommunityReportVersion.kb_id == kb_ids[0],
+                    CommunityReportVersion.status == 'active'
+                ).order_by(CommunityReportVersion.version.desc()).first()
+                return version.version if version else None
+        except Exception as e:
+            logging.debug(f"Version query failed: {e}")
+        return None
+
     def query_rewrite(self, llm, question, idxnms, kb_ids):
         ty2ents = get_entity_type2samples(idxnms, kb_ids)
         hint_prompt = PROMPTS["minirag_query2kwd"].format(query=question,
@@ -297,6 +312,12 @@ class KGSearch(Dealer):
         fltr = deepcopy(condition)
         fltr["knowledge_graph_kwd"] = "community_report"
         fltr["entities_kwd"] = entities
+        
+        # Filter by active version if version filtering is enabled
+        active_version = self._get_active_community_version(kb_ids)
+        if active_version is not None:
+            fltr["version_int"] = active_version
+        
         comm_res = self.dataStore.search(fields, [], fltr, [],
                                          OrderByExpr(), 0, topn, idxnms, kb_ids)
         comm_res_fields = self.dataStore.get_fields(comm_res, fields)

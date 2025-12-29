@@ -729,9 +729,9 @@
                     "is_tools": false
                 },
                 {
-                    "llm_name": "gte-rerank",
-                    "tags": "RE-RANK,4k",
-                    "max_tokens": 4000,
+                    "llm_name": "qwen3-rerank",
+                    "tags": "RE-RANK,8k",
+                    "max_tokens": 8000,
                     "model_type": "rerank"
                 },
                 {

@@ -18,6 +18,7 @@
 import logging
 import os
 import json
+import asyncio
 from quart import request
 from peewee import OperationalError
 from api.db.db_models import File
@@ -25,7 +26,7 @@ from api.db.services.document_service import DocumentService, queue_raptor_o_gra
 from api.db.services.file2document_service import File2DocumentService
 from api.db.services.file_service import FileService
 from api.db.services.knowledgebase_service import KnowledgebaseService
-from api.db.services.task_service import GRAPH_RAPTOR_FAKE_DOC_ID, TaskService
+from api.db.services.task_service import GRAPH_RAPTOR_FAKE_DOC_ID, TaskService, queue_cugraph_task
 from api.db.services.user_service import TenantService
 from common.constants import RetCode, FileSource, StatusEnum
 from api.utils.api_utils import (
@@ -50,6 +51,11 @@ from api.utils.validation_utils import (
 from rag.nlp import search
 from common.constants import PAGERANK_FLD
 from common import settings
+
+
+def _check_cugraph_enabled() -> bool:
+    """Check if cuGraph is enabled via environment variable."""
+    return os.getenv("CuGraphEnabled", "").lower() == "true"
 
 
 @manager.route("/datasets", methods=["POST"])  # noqa: F821
@@ -548,6 +554,10 @@ def run_graphrag(tenant_id,dataset_id):
             code=RetCode.AUTHENTICATION_ERROR
         )
 
+    # New parameters for selective processing
+    doc_ids = request.args.getlist("doc_ids") or []  # Optional: specific doc IDs to process
+    force = request.args.get("force", "false").lower() == "true"  # Optional: force re-processing
+
     ok, kb = KnowledgebaseService.get_by_id(dataset_id)
     if not ok:
         return get_error_data_result(message="Invalid Dataset ID")
@@ -561,19 +571,16 @@ def run_graphrag(tenant_id,dataset_id):
         if task and task.progress not in [-1, 1]:
             return get_error_data_result(message=f"Task {task_id} in progress with status {task.progress}. A Graph Task is already running.")
 
-    documents, _ = DocumentService.get_by_kb_id(
-        kb_id=dataset_id,
-        page_number=0,
-        items_per_page=0,
-        orderby="create_time",
-        desc=False,
-        keywords="",
-        run_status=[],
-        types=[],
-        suffix=[],
-    )
+    # Use new method to get documents based on processing status
+    documents = DocumentService.get_docs_for_graphrag(dataset_id, doc_ids=doc_ids if doc_ids else None, force=force)
+    
     if not documents:
-        return get_error_data_result(message=f"No documents in Dataset {dataset_id}")
+        if doc_ids:
+            return get_error_data_result(message=f"No unprocessed documents found for specified doc_ids in Dataset {dataset_id}")
+        elif force:
+            return get_error_data_result(message=f"No documents in Dataset {dataset_id}")
+        else:
+            return get_error_data_result(message=f"No unprocessed documents in Dataset {dataset_id}. Use force=true to reprocess.")
 
     sample_document = documents[0]
     document_ids = [document["id"] for document in documents]
@@ -583,8 +590,101 @@ def run_graphrag(tenant_id,dataset_id):
     if not KnowledgebaseService.update_by_id(kb.id, {"graphrag_task_id": task_id}):
         logging.warning(f"Cannot save graphrag_task_id for Dataset {dataset_id}")
 
-    return get_result(data={"graphrag_task_id": task_id})
+    return get_result(data={"graphrag_task_id": task_id, "doc_count": len(document_ids)})
 
+@manager.route("/datasets/<dataset_id>/run_graphrag_fix", methods=["POST"])  # noqa: F821
+@token_required
+async def run_graphrag_fix(tenant_id, dataset_id):
+    """Fix GraphRAG status by checking OSS storage and updating document statuses."""
+    from graphrag.utils import does_graph_contains_in_oss
+    
+    if not dataset_id:
+        return get_error_data_result(message='Lack of "dataset_id"')
+        
+    if not KnowledgebaseService.accessible(dataset_id, tenant_id):
+        return get_error_data_result(message="You don't own the dataset.")
+
+    # Try to get parameters from JSON body first, then fallback to args
+    try:
+        req = await request.get_json() or {}
+    except Exception:
+        req = {}
+        
+    # Get parameters (support both JSON and query params)
+    doc_ids = req.get("doc_ids")
+    if doc_ids is None:
+        doc_ids = request.args.getlist("doc_ids") or []
+        
+    force = req.get("force")
+    if force is None:
+        force = request.args.get("force", "false").lower() == "true"
+
+    ok, kb = KnowledgebaseService.get_by_id(dataset_id)
+    if not ok:
+        return get_error_data_result(message="Invalid Knowledgebase ID")
+
+    # Get documents using the same method as run_graphrag, but force=True to ensure we see 'processing' docs
+    documents = DocumentService.get_docs_for_graphrag(dataset_id, doc_ids=doc_ids if doc_ids else None, force=True)
+    
+    # Filter to only documents with 'processing' status
+    processing_docs = [doc for doc in documents if doc.get("graphrag_status") == "processing"]
+    
+    if not processing_docs:
+        return get_error_data_result(message=f"No documents with 'processing' status found in Knowledgebase {dataset_id}")
+
+    # Track results
+    finished_doc_ids = []
+    reset_doc_ids = []
+    
+    # Process each document
+    for doc in processing_docs:
+        doc_id = doc["id"]
+        try:
+            # Check if graph exists in OSS
+            graph_exists = await asyncio.to_thread(does_graph_contains_in_oss, doc_id)
+            
+            if graph_exists:
+                # Graph exists in OSS - mark as finished
+                finished_doc_ids.append(doc_id)
+            else:
+                # Graph doesn't exist in OSS - reset status
+                reset_doc_ids.append(doc_id)
+        except Exception as e:
+            logging.exception(f"Error checking graph for doc {doc_id}: {e}")
+            # On error, reset the status
+            reset_doc_ids.append(doc_id)
+    
+    # Update document statuses
+    if finished_doc_ids:
+        DocumentService.update_graphrag_status(finished_doc_ids, "finished")
+    
+    if reset_doc_ids:
+        # Reset status to None (null in database) by directly updating
+        DocumentService.model.update(graphrag_status=None).where(
+            DocumentService.model.id.in_(reset_doc_ids)
+        ).execute()
+    
+    # Update task progress to 1 (completed) if task exists
+    task_id = kb.graphrag_task_id
+    if task_id:
+        ok, task = TaskService.get_by_id(task_id)
+        if ok and task:
+            TaskService.update_progress(task_id, {
+                "progress": 1,
+                "progress_msg": f"GraphRAG fix completed: {len(finished_doc_ids)} finished, {len(reset_doc_ids)} reset"
+            })
+    
+    # Clear the knowledgebase's graphrag_task_id
+    if not KnowledgebaseService.update_by_id(kb.id, {"graphrag_task_id": ""}):
+        logging.warning(f"Cannot clear graphrag_task_id for kb {dataset_id}")
+    
+    return get_result(data={
+        "processed_count": len(processing_docs),
+        "finished_count": len(finished_doc_ids),
+        "reset_count": len(reset_doc_ids),
+        "finished_doc_ids": finished_doc_ids,
+        "reset_doc_ids": reset_doc_ids
+    })
 
 @manager.route("/datasets/<dataset_id>/trace_graphrag", methods=["GET"])  # noqa: F821
 @token_required
@@ -613,6 +713,238 @@ def trace_graphrag(tenant_id,dataset_id):
     return get_result(data=task.to_dict())
 
 
+@manager.route("/datasets/<dataset_id>/trace_cugraph_merge", methods=["GET"])  # noqa: F821
+@token_required
+def trace_cugraph_merge(tenant_id,dataset_id):
+    if not dataset_id:
+        return get_error_data_result(message='Lack of "Dataset ID"')
+
+    if not KnowledgebaseService.accessible(dataset_id, tenant_id):
+        return get_result(
+            data=False,
+            message='No authorization.',
+            code=RetCode.AUTHENTICATION_ERROR
+        )
+    ok, kb = KnowledgebaseService.get_by_id(dataset_id)
+    if not ok:
+        return get_error_data_result(message="Invalid Dataset ID")
+
+    task_id = kb.merge_task_id
+    if not task_id:
+        return get_result(data={})
+
+    ok, task = TaskService.get_by_id(task_id)
+    if not ok:
+        return get_result(data={})
+
+    return get_result(data=task.to_dict())
+
+
+@manager.route("/datasets/<dataset_id>/trace_cugraph_community", methods=["GET"])  # noqa: F821
+@token_required
+def trace_cugraph_community(tenant_id,dataset_id):
+    if not dataset_id:
+        return get_error_data_result(message='Lack of "Dataset ID"')
+
+    if not KnowledgebaseService.accessible(dataset_id, tenant_id):
+        return get_result(
+            data=False,
+            message='No authorization.',
+            code=RetCode.AUTHENTICATION_ERROR
+        )
+    ok, kb = KnowledgebaseService.get_by_id(dataset_id)
+    if not ok:
+        return get_error_data_result(message="Invalid Dataset ID")
+
+    task_id = kb.community_task_id
+    if not task_id:
+        return get_result(data={})
+
+    ok, task = TaskService.get_by_id(task_id)
+    if not ok:
+        return get_result(data={})
+
+    return get_result(data=task.to_dict())
+
+
+@manager.route("/datasets/<dataset_id>/run_cugraph_merge", methods=["POST"])  # noqa: F821
+@token_required
+def run_cugraph_merge(tenant_id, dataset_id):
+    """
+    Trigger cuGraph merge task for distributed global graph processing.
+    ---
+    tags:
+      - Datasets
+    security:
+      - ApiKeyAuth: []
+    parameters:
+      - in: path
+        name: dataset_id
+        type: string
+        required: true
+        description: ID of the dataset.
+      - in: header
+        name: Authorization
+        type: string
+        required: true
+        description: Bearer token for authentication.
+    responses:
+      200:
+        description: Successful operation.
+        schema:
+          type: object
+          properties:
+            data:
+              type: object
+              properties:
+                task_id:
+                  type: string
+                  description: ID of the created cuGraph merge task.
+                status:
+                  type: string
+                  description: Task status (pending).
+                task_type:
+                  type: string
+                  description: Type of task (cugraph_merge).
+    """
+    # Check if cuGraph is enabled
+    if not _check_cugraph_enabled():
+        return get_error_data_result(message="cuGraph is not enabled. Set CuGraphEnabled=1 environment variable.")
+    
+    if not dataset_id:
+        return get_error_data_result(message='Lack of "Dataset ID"')
+    
+    if not KnowledgebaseService.accessible(dataset_id, tenant_id):
+        return get_result(
+            data=False,
+            message='No authorization.',
+            code=RetCode.AUTHENTICATION_ERROR
+        )
+    
+    ok, kb = KnowledgebaseService.get_by_id(dataset_id)
+    if not ok:
+        return get_error_data_result(message="Invalid Dataset ID")
+    
+    # Check for existing running task
+    task_id = kb.merge_task_id
+    if task_id:
+        ok, task = TaskService.get_by_id(task_id)
+        if not ok:
+            logging.warning(f"A valid cuGraph merge task id is expected for Dataset {dataset_id}")
+        
+        if task and task.progress not in [-1, 1]:
+            return get_error_data_result(
+                message=f"Task {task_id} in progress with status {task.progress}. A cuGraph merge task is already running."
+            )
+    
+    # Queue cuGraph merge task
+    try:
+        task_id = queue_cugraph_task(
+            kb_id=dataset_id,
+            tenant_id=kb.tenant_id,
+            task_type="merge",
+            priority=0
+        )
+    except Exception as e:
+        logging.error(f"Failed to queue cuGraph merge task: {e}")
+        return get_error_data_result(message=f"Failed to queue task: {str(e)}")
+    
+    # Update KB with task_id
+    if not KnowledgebaseService.update_by_id(kb.id, {"merge_task_id": task_id}):
+        logging.warning(f"Cannot save merge_task_id for Dataset {dataset_id}")
+    
+    return get_result(data={"task_id": task_id, "status": "pending", "task_type": "cugraph_merge"})
+
+
+@manager.route("/datasets/<dataset_id>/run_cugraph_community_report", methods=["POST"])  # noqa: F821
+@token_required
+def run_cugraph_community_report(tenant_id, dataset_id):
+    """
+    Trigger cuGraph community report task for distributed community detection.
+    ---
+    tags:
+      - Datasets
+    security:
+      - ApiKeyAuth: []
+    parameters:
+      - in: path
+        name: dataset_id
+        type: string
+        required: true
+        description: ID of the dataset.
+      - in: header
+        name: Authorization
+        type: string
+        required: true
+        description: Bearer token for authentication.
+    responses:
+      200:
+        description: Successful operation.
+        schema:
+          type: object
+          properties:
+            data:
+              type: object
+              properties:
+                task_id:
+                  type: string
+                  description: ID of the created cuGraph community report task.
+                status:
+                  type: string
+                  description: Task status (pending).
+                task_type:
+                  type: string
+                  description: Type of task (cugraph_community_report).
+    """
+    # Check if cuGraph is enabled
+    if not _check_cugraph_enabled():
+        return get_error_data_result(message="cuGraph is not enabled. Set CuGraphEnabled=1 environment variable.")
+    
+    if not dataset_id:
+        return get_error_data_result(message='Lack of "Dataset ID"')
+    
+    if not KnowledgebaseService.accessible(dataset_id, tenant_id):
+        return get_result(
+            data=False,
+            message='No authorization.',
+            code=RetCode.AUTHENTICATION_ERROR
+        )
+    
+    ok, kb = KnowledgebaseService.get_by_id(dataset_id)
+    if not ok:
+        return get_error_data_result(message="Invalid Dataset ID")
+    
+    # Check for existing running task
+    task_id = kb.community_task_id
+    if task_id:
+        ok, task = TaskService.get_by_id(task_id)
+        if not ok:
+            logging.warning(f"A valid cuGraph community task id is expected for Dataset {dataset_id}")
+        
+        if task and task.progress not in [-1, 1]:
+            return get_error_data_result(
+                message=f"Task {task_id} in progress with status {task.progress}. A cuGraph community report task is already running."
+            )
+    
+    # Queue cuGraph community report task
+    try:
+        task_id = queue_cugraph_task(
+            kb_id=dataset_id,
+            tenant_id=kb.tenant_id,
+            task_type="community_report",
+            priority=0
+        )
+    except Exception as e:
+        logging.error(f"Failed to queue cuGraph community report task: {e}")
+        return get_error_data_result(message=f"Failed to queue task: {str(e)}")
+    
+    # Update KB with task_id
+    if not KnowledgebaseService.update_by_id(kb.id, {"community_task_id": task_id}):
+        logging.warning(f"Cannot save community_task_id for Dataset {dataset_id}")
+    
+    return get_result(data={"task_id": task_id, "status": "pending", "task_type": "cugraph_community_report"})
+
+
 @manager.route("/datasets/<dataset_id>/run_raptor", methods=["POST"])  # noqa: F821
 @token_required
 def run_raptor(tenant_id,dataset_id):
@@ -624,6 +956,10 @@ def run_raptor(tenant_id,dataset_id):
             message='No authorization.',
             code=RetCode.AUTHENTICATION_ERROR
         )
+
+    # New parameters for selective processing
+    doc_ids = request.args.getlist("doc_ids") or []  # Optional: specific doc IDs to process
+    force = request.args.get("force", "false").lower() == "true"  # Optional: force re-processing
 
     ok, kb = KnowledgebaseService.get_by_id(dataset_id)
     if not ok:
@@ -638,19 +974,16 @@ def run_raptor(tenant_id,dataset_id):
         if task and task.progress not in [-1, 1]:
             return get_error_data_result(message=f"Task {task_id} in progress with status {task.progress}. A RAPTOR Task is already running.")
 
-    documents, _ = DocumentService.get_by_kb_id(
-        kb_id=dataset_id,
-        page_number=0,
-        items_per_page=0,
-        orderby="create_time",
-        desc=False,
-        keywords="",
-        run_status=[],
-        types=[],
-        suffix=[],
-    )
+    # Use new method to get documents based on processing status
+    documents = DocumentService.get_docs_for_raptor(dataset_id, doc_ids=doc_ids if doc_ids else None, force=force)
+    
     if not documents:
-        return get_error_data_result(message=f"No documents in Dataset {dataset_id}")
+        if doc_ids:
+            return get_error_data_result(message=f"No unprocessed documents found for specified doc_ids in Dataset {dataset_id}")
+        elif force:
+            return get_error_data_result(message=f"No documents in Dataset {dataset_id}")
+        else:
+            return get_error_data_result(message=f"No unprocessed documents in Dataset {dataset_id}. Use force=true to reprocess.")
 
     sample_document = documents[0]
     document_ids = [document["id"] for document in documents]
@@ -660,7 +993,7 @@ def run_raptor(tenant_id,dataset_id):
     if not KnowledgebaseService.update_by_id(kb.id, {"raptor_task_id": task_id}):
         logging.warning(f"Cannot save raptor_task_id for Dataset {dataset_id}")
 
-    return get_result(data={"raptor_task_id": task_id})
+    return get_result(data={"raptor_task_id": task_id, "doc_count": len(document_ids)})
 
 
 @manager.route("/datasets/<dataset_id>/trace_raptor", methods=["GET"])  # noqa: F821

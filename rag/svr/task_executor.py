@@ -22,6 +22,22 @@ import random
 import sys
 import threading
 import time
+import os
+import sys
+
+# Add project root to sys.path to ensure imports work on Ray workers
+project_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+if project_root not in sys.path:
+    sys.path.insert(0, project_root)
+_ray_init_lock = threading.Lock()
+RAY_ENABLED = os.environ.get('RAY_ENABLED', '0') == '1'
+if RAY_ENABLED:
+    import ray
+    from ray.util.client import ray as ray_client
+
+RAY_ENABLED = os.environ.get('RAY_ENABLED', '0') == '1'
+if RAY_ENABLED:
+    import ray
 
 from api.db import PIPELINE_SPECIAL_PROGRESS_FREEZE_TASK_TYPES
 from api.db.services.knowledgebase_service import KnowledgebaseService
@@ -96,6 +112,8 @@ TASK_TYPE_TO_PIPELINE_TASK_TYPE = {
     "raptor": PipelineTaskType.RAPTOR,
     "graphrag": PipelineTaskType.GRAPH_RAG,
     "mindmap": PipelineTaskType.MINDMAP,
+    "cugraph_merge": PipelineTaskType.GRAPH_RAG,
+    "cugraph_community_report": PipelineTaskType.GRAPH_RAG,
 }
 
 UNACKED_ITERATOR = None
@@ -118,6 +136,8 @@ chunk_limiter = asyncio.Semaphore(MAX_CONCURRENT_CHUNK_BUILDERS)
 embed_limiter = asyncio.Semaphore(MAX_CONCURRENT_CHUNK_BUILDERS)
 minio_limiter = asyncio.Semaphore(MAX_CONCURRENT_MINIO)
 kg_limiter = asyncio.Semaphore(2)
+kg_distribute_graph_limiter = asyncio.Semaphore(1)
+
 WORKER_HEARTBEAT_TIMEOUT = int(os.environ.get('WORKER_HEARTBEAT_TIMEOUT', '120'))
 stop_event = threading.Event()
 
@@ -221,8 +241,7 @@ async def get_storage_binary(bucket, name):
     return await asyncio.to_thread(settings.STORAGE_IMPL.get, bucket, name)
 
 
-@timeout(60*80, 1)
-async def build_chunks(task, progress_callback):
+async def do_build_chunks(task, progress_callback):
     if task["size"] > settings.DOC_MAXIMUM_SIZE:
         set_progress(task["id"], prog=-1, msg="File size exceeds( <= %dMb )" %
                                               (int(settings.DOC_MAXIMUM_SIZE / 1024 / 1024)))
@@ -269,6 +288,9 @@ async def build_chunks(task, progress_callback):
         logging.exception("Chunking {}/{} got exception".format(task["location"], task["name"]))
         raise
 
+    # Free PDF binary - no longer needed after chunking
+    del binary
+
     docs = []
     doc = {
         "doc_id": task["doc_id"],
@@ -312,6 +334,9 @@ async def build_chunks(task, progress_callback):
 
     el = timer() - st
     logging.info("MINIO PUT({}) cost {:.3f} s".format(task["name"], el))
+
+    # Free the original chunks list - images already uploaded to minio
+    del cks
 
     if task["parser_config"].get("auto_keywords", 0):
         st = timer()
@@ -468,6 +493,17 @@ async def build_chunks(task, progress_callback):
         progress_callback(msg="Tagging {} chunks completed in {:.2f}s".format(len(docs), timer() - st))
 
     return docs
+
+
+@timeout(60*80, 1)
+async def build_chunks(task, progress_callback):
+    if RAY_ENABLED:
+        from remote_entry import build_chunks_remote
+        await ray_init()
+        future = build_chunks_remote.remote(task)
+        return await asyncio.to_thread(ray.get, future)
+    else:
+        return await do_build_chunks(task, progress_callback)
 
 
 def build_TOC(task, docs, progress_callback):
@@ -931,17 +967,35 @@ async def do_handle_task(task):
 
         # bind LLM for raptor
         chat_model = LLMBundle(task_tenant_id, LLMType.CHAT, llm_name=task_llm_id, lang=task_language)
-        # run RAPTOR
-        async with kg_limiter:
-            chunks, token_count = await run_raptor_for_kb(
-                row=task,
-                kb_parser_config=kb_parser_config,
-                chat_mdl=chat_model,
-                embd_mdl=embedding_model,
-                vector_size=vector_size,
-                callback=progress_callback,
-                doc_ids=task.get("doc_ids", []),
-            )
+        
+        # Mark documents as processing
+        doc_ids_to_process = task.get("doc_ids", [])
+        if doc_ids_to_process:
+            DocumentService.update_raptor_status(doc_ids_to_process, "processing")
+        
+        try:
+            # run RAPTOR
+            async with kg_limiter:
+                chunks, token_count = await run_raptor_for_kb(
+                    row=task,
+                    kb_parser_config=kb_parser_config,
+                    chat_mdl=chat_model,
+                    embd_mdl=embedding_model,
+                    vector_size=vector_size,
+                    callback=progress_callback,
+                    doc_ids=doc_ids_to_process,
+                )
+            
+            # Mark all processed docs as finished
+            if doc_ids_to_process:
+                DocumentService.update_raptor_status(doc_ids_to_process, "finished")
+                
+        except Exception as e:
+            # Mark all docs as failed on exception
+            if doc_ids_to_process:
+                DocumentService.update_raptor_status(doc_ids_to_process, "failed")
+            raise
+        
         if fake_doc_ids := task.get("doc_ids", []):
             task_doc_id = fake_doc_ids[0] # use the first document ID to represent this task for logging purposes
     # Either using graphrag or Standard chunking methods
@@ -978,25 +1032,61 @@ async def do_handle_task(task):
         chat_model = LLMBundle(task_tenant_id, LLMType.CHAT, llm_name=task_llm_id, lang=task_language)
         with_resolution = graphrag_conf.get("resolution", False)
         with_community = graphrag_conf.get("community", False)
-        async with kg_limiter:
-            # await run_graphrag(task, task_language, with_resolution, with_community, chat_model, embedding_model, progress_callback)
-            result = await run_graphrag_for_kb(
-                row=task,
-                doc_ids=task.get("doc_ids", []),
-                language=task_language,
-                kb_parser_config=kb_parser_config,
-                chat_model=chat_model,
-                embedding_model=embedding_model,
-                callback=progress_callback,
-                with_resolution=with_resolution,
-                with_community=with_community,
-            )
-            logging.info(f"GraphRAG task result for task {task}:\n{result}")
+        
+        # Mark documents as processing
+        doc_ids_to_process = task.get("doc_ids", [])
+        if doc_ids_to_process:
+            DocumentService.update_graphrag_status(doc_ids_to_process, "processing")
+        
+        try:
+            async with kg_limiter:
+                # await run_graphrag(task, task_language, with_resolution, with_community, chat_model, embedding_model, progress_callback)
+                result = await run_graphrag_for_kb(
+                    row=task,
+                    doc_ids=doc_ids_to_process,
+                    language=task_language,
+                    kb_parser_config=kb_parser_config,
+                    chat_model=chat_model,
+                    embedding_model=embedding_model,
+                    callback=progress_callback,
+                    with_resolution=with_resolution,
+                    with_community=with_community,
+                )
+                logging.info(f"GraphRAG task result for task {task}:\n{result}")
+            
+            # Update document status based on results
+            ok_docs = result.get("ok_docs", [])
+            failed_docs = [d[0] if isinstance(d, tuple) else d for d in result.get("failed_docs", [])]
+            
+            if ok_docs:
+                DocumentService.update_graphrag_status(ok_docs, "finished")
+                # If CuGraph is enabled (implied by subgraph generation or config), set merge status to processing
+                # Checking if we are in a mode where subgraphs are produced for CuGraph
+                if os.getenv("CuGraphEnabled", "").lower() == "true": 
+                     DocumentService.update_graph_merge_status(ok_docs, "processing")
+
+            if failed_docs:
+                DocumentService.update_graphrag_status(failed_docs, "failed")
+                
+        except Exception as e:
+            # Mark all docs as failed on exception
+            if doc_ids_to_process:
+                DocumentService.update_graphrag_status(doc_ids_to_process, "failed")
+            raise
+            
         progress_callback(prog=1.0, msg="Knowledge Graph done ({:.2f}s)".format(timer() - start_ts))
         return
     elif task_type == "mindmap":
         progress_callback(1, "place holder")
         pass
+        return
+    elif task_type.startswith("cugraph_"):
+        # cuGraph distributed tasks (merge, community_report)
+        from graphrag.cugraph.tasks import run_cugraph_task
+        
+        logging.info(f"Running cuGraph task: {task_type} for kb {task_dataset_id}")
+        async with kg_distribute_graph_limiter:
+            await asyncio.to_thread(run_cugraph_task, task)
         return
     else:
         # Standard chunking methods
@@ -1195,6 +1285,19 @@ async def task_manager():
     finally:
         task_limiter.release()
 
+async def ray_init():
+    if RAY_ENABLED:
+        try:
+            # 核心修改：无条件执行 init
+            # 不要去检查 is_connected，因为即使连接着，当前线程也可能需要重新绑定上下文
+            # ignore_reinit_error=True 会自动处理 "已经初始化" 的情况
+            # allow_multiple=True causes connection issues with auto_init mechanism in Ray Client
+            ray.init(
+                ignore_reinit_error=True
+            )
+        except Exception as e:
+            logging.error(f"[RAGFlow] Ray init failed: {e}")
+            # 这里可以选择 raise，或者打印日志后由后续代码决定
 
 async def main():
     # Stagger executor startup to prevent connection storm to Infinity
@@ -1224,6 +1327,7 @@ async def main():
     settings.check_and_install_torch()
     logging.info(f'default embedding config: {settings.EMBEDDING_CFG}')
     settings.print_rag_settings()
+        
     if sys.platform != "win32":
         signal.signal(signal.SIGUSR1, start_tracemalloc_and_snapshot)
         signal.signal(signal.SIGUSR2, stop_tracemalloc)
@@ -1247,6 +1351,9 @@ async def main():
         await asyncio.gather(*tasks, return_exceptions=True)
         report_task.cancel()
         await asyncio.gather(report_task, return_exceptions=True)
+        if RAY_ENABLED:
+            logging.info("Shutting down Ray...")
+            ray.shutdown()
     logging.error("BUG!!! You should not reach here!!!")
 
 if __name__ == "__main__":

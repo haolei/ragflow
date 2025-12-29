@@ -78,11 +78,13 @@ class TableStructureRecognizer(Recognizer):
                 for b in tbl
             ]
             if not lts:
+                res.append([])
                 continue
 
             left = [b["x0"] for b in lts if b["label"].find("row") > 0 or b["label"].find("header") > 0]
             right = [b["x1"] for b in lts if b["label"].find("row") > 0 or b["label"].find("header") > 0]
             if not left:
+                res.append([])
                 continue
             left = np.mean(left) if len(left) > 4 else np.min(left)
             right = np.mean(right) if len(right) > 4 else np.max(right)

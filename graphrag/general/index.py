@@ -306,6 +306,19 @@ async def run_graphrag_for_kb(
     await kb_lock.spin_acquire()
     callback(msg=f"[GraphRAG] kb:{kb_id} merge lock acquired")
 
+    # cuGraph Modification: Skip local merge/resolution/community if enabled
+    if os.getenv("CuGraphEnabled", "").lower() == "true":
+        callback(msg=f"[GraphRAG-Distributed] Subgraphs exported. Skipping local merge/indexing. Manual merge required.")
+        kb_lock.release()
+        now = asyncio.get_running_loop().time()
+        return {
+            "ok_docs": ok_docs,
+            "failed_docs": failed_docs,
+            "total_docs": len(doc_ids),
+            "total_chunks": total_chunks,
+            "seconds": now - start,
+        }
+
     if has_canceled(row["id"]):
         callback(msg=f"Task {row['id']} cancelled before merging subgraphs.")
         raise TaskCanceledException(f"Task {row['id']} was cancelled")
@@ -392,7 +405,7 @@ async def run_graphrag_for_kb(
 
 
 async def generate_subgraph(
-    extractor: Extractor,
+    extractor: type[Extractor],
     tenant_id: str,
     kb_id: str,
     doc_id: str,
@@ -451,6 +464,19 @@ async def generate_subgraph(
     tidy_graph(subgraph, callback, check_attribute=False)
 
     subgraph.graph["source_id"] = [doc_id]
+    
+    # cuGraph Integration: Export to Parquet if enabled
+    cugraph_enabled = os.getenv("CuGraphEnabled", "").lower() == "true"
+    
+    if cugraph_enabled:
+        from graphrag.cugraph.parquet_exporter import export_subgraph_to_parquet
+        
+        export_subgraph_to_parquet(subgraph, doc_id, settings.OSS_MOUNT_PATH)
+        
+        # Skip local merge if distributed engine is active
+        return subgraph
+    
+    # Original ElasticSearch storage flow
     chunk = {
         "content_with_weight": json.dumps(nx.node_link_data(subgraph, edges="edges"), ensure_ascii=False),
         "knowledge_graph_kwd": "subgraph",
@@ -569,6 +595,30 @@ async def extract_community(
         callback(msg=f"Task {task_id} cancelled during community indexing.")
         raise TaskCanceledException(f"Task {task_id} was cancelled")
 
+    # Get next version number for community reports
+    from api.db.db_models import CommunityReportVersion
+    try:
+        current_version = CommunityReportVersion.select().where(
+            CommunityReportVersion.kb_id == kb_id,
+            CommunityReportVersion.status == 'active'
+        ).order_by(CommunityReportVersion.version.desc()).first()
+        next_version = (current_version.version + 1) if current_version else 1
+    except Exception as e:
+        logging.warning(f"Version query failed, using version 1: {e}")
+        next_version = 1
+    
+    # Create new version record with 'building' status
+    version_id = get_uuid()
+    try:
+        CommunityReportVersion.create(
+            id=version_id,
+            kb_id=kb_id,
+            version=next_version,
+            status='building'
+        )
+    except Exception as e:
+        logging.warning(f"Failed to create version record: {e}")
+
     chunks = []
     for stru, rep in zip(community_structure, community_reports):
         obj = {
@@ -588,6 +638,7 @@ async def extract_community(
             "kb_id": kb_id,
             "source_id": list(doc_ids),
             "available_int": 0,
+            "version_int": next_version,  # Add version field
         }
         chunk["content_sm_ltks"] = rag_tokenizer.fine_grained_tokenize(chunk["content_ltks"])
         chunks.append(chunk)
@@ -599,6 +650,15 @@ async def extract_community(
         if doc_store_result:
             error_message = f"Insert chunk error: {doc_store_result}, please check log file and Elasticsearch/Infinity status!"
             raise Exception(error_message)
+
+    # Update version status to 'active' after successful insert
+    try:
+        CommunityReportVersion.update(status='active').where(
+            CommunityReportVersion.id == version_id
+        ).execute()
+        callback(msg=f"Community report version {next_version} activated.")
+    except Exception as e:
+        logging.warning(f"Failed to update version status: {e}")
 
     if task_id and has_canceled(task_id):
         callback(msg=f"Task {task_id} cancelled after community indexing.")

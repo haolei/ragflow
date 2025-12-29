@@ -94,6 +94,7 @@ def _compute_leiden_communities(
 
 def run(graph: nx.Graph, args: dict[str, Any]) -> dict[int, dict[str, dict]]:
     """Run method definition."""
+    # Use graspologic hierarchical_leiden for multi-level community detection
     max_cluster_size = args.get("max_cluster_size", 12)
     use_lcc = args.get("use_lcc", True)
     if args.get("verbose", False):

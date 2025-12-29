@@ -475,7 +475,10 @@ class Pdf(PdfParser):
             tbls, figures = self._extract_table_figure(True, zoomin, True, True, True)
             self._concat_downward()
             logging.info("layouts cost: {}s".format(timer() - first_start))
-            return [(b["text"], self._line_tag(b, zoomin)) for b in self.boxes], tbls, figures
+            res = [(b["text"], self._line_tag(b, zoomin)) for b in self.boxes]
+            self.boxes = []
+            self.page_layout = []
+            return res, tbls, figures
         else:
             tbls = self._extract_table_figure(True, zoomin, True, True)
             self._naive_vertical_merge()
@@ -483,7 +486,10 @@ class Pdf(PdfParser):
             self._final_reading_order_merge()
             # self._filter_forpages()
             logging.info("layouts cost: {}s".format(timer() - first_start))
-            return [(b["text"], self._line_tag(b, zoomin)) for b in self.boxes], tbls
+            res = [(b["text"], self._line_tag(b, zoomin)) for b in self.boxes]
+            self.boxes = []
+            self.page_layout = []
+            return res, tbls
 
 
 class Markdown(MarkdownParser):
@@ -765,6 +771,8 @@ def chunk(filename, binary=None, from_page=0, to_page=100000, lang="Chinese", ca
             parser_config["chunk_token_num"] = 0
 
         res = tokenize_table(tables, doc, is_english)
+        # Free table images - already referenced in res chunks
+        del tables
         callback(0.8, "Finish parsing.")
 
     elif re.search(r"\.(csv|xlsx?)$", filename, re.IGNORECASE):
@@ -966,6 +974,13 @@ def chunk(filename, binary=None, from_page=0, to_page=100000, lang="Chinese", ca
                     "delimiter", "\n!?。；！？"))
 
             res.extend(tokenize_chunks(chunks, doc, is_english, pdf_parser, child_delimiters_pattern=child_deli))
+
+    # Free parser and intermediate data - no longer needed after tokenization
+    if pdf_parser is not None:
+        if hasattr(pdf_parser, 'page_images') and hasattr(pdf_parser.page_images, 'cleanup'):
+            pdf_parser.page_images.cleanup()
+        del pdf_parser
+        pdf_parser = None
 
     if urls and parser_config.get("analyze_hyperlink", False) and is_root:
         for index, url in enumerate(urls):

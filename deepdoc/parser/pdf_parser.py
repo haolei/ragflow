@@ -15,6 +15,7 @@
 #
 
 import asyncio
+import gc
 import logging
 import math
 import os
@@ -43,9 +44,111 @@ from rag.nlp import rag_tokenizer
 from rag.prompts.generator import vision_llm_describe_prompt
 from common import settings
 
+
 LOCK_KEY_pdfplumber = "global_shared_lock_pdfplumber"
 if LOCK_KEY_pdfplumber not in sys.modules:
     sys.modules[LOCK_KEY_pdfplumber] = threading.Lock()
+
+
+
+
+class LazyImageList(list):
+    def __init__(self, pdf_input, zoomin, page_from, page_to):
+        from collections import OrderedDict
+        
+        # Store only the file path (str) or a BytesIO copy (bytes)
+        # to avoid keeping a duplicate reference to the raw bytes.
+        self._is_file_path = isinstance(pdf_input, str)
+        if self._is_file_path:
+            self._pdf_path = pdf_input
+            self.pdf_bytes_io = None
+        else:
+            self._pdf_path = None
+            self.pdf_bytes_io = BytesIO(pdf_input)
+        self.zoomin = zoomin
+        self.page_from = page_from
+        self.page_to = page_to
+        self.cache = OrderedDict()  # Use OrderedDict for O(1) LRU operations
+        self.lock = threading.Lock()
+        self._cleaned_up = False  # Flag to prevent usage after cleanup
+        
+        with sys.modules[LOCK_KEY_pdfplumber]:
+            with self._open_pdf() as pdf:
+                self.total_page = len(pdf.pages)
+        self.valid_pages = max(0, min(self.total_page, self.page_to) - self.page_from)
+
+    def _open_pdf(self):
+        if self._is_file_path:
+            return pdfplumber.open(self._pdf_path)
+        else:
+            # Reuse cached BytesIO, but seek to start
+            if self.pdf_bytes_io is None:
+                raise RuntimeError("BytesIO has been closed, cannot open PDF")
+            self.pdf_bytes_io.seek(0)
+            return pdfplumber.open(self.pdf_bytes_io)
+
+    def __len__(self):
+        return self.valid_pages
+
+    def __getitem__(self, i):
+        if self._cleaned_up:
+            raise RuntimeError("LazyImageList has been cleaned up and cannot be used")
+        
+        if isinstance(i, slice):
+            return [self[j] for j in range(*i.indices(self.valid_pages))]
+
+        if i < 0:
+            i += self.valid_pages
+        if i >= self.valid_pages or i < 0:
+            raise IndexError(f"Index {i} out of range for {self.valid_pages} pages")
+
+        with self.lock:
+            if i in self.cache:
+                # LRU: Move to end (O(1) with OrderedDict)
+                self.cache.move_to_end(i)
+                return self.cache[i]
+
+            # Evict least recently used if cache is full
+            if len(self.cache) > 8:
+                # Pop first item (least recently used) - O(1) with OrderedDict
+                self.cache.popitem(last=False)
+
+            with sys.modules[LOCK_KEY_pdfplumber]:
+                with self._open_pdf() as pdf:
+                    self.cache[i] = pdf.pages[self.page_from + i].to_image(
+                        resolution=72 * self.zoomin, antialias=True
+                    ).annotated
+
+            return self.cache[i]
+
+    def __iter__(self):
+        for i in range(self.valid_pages):
+            yield self[i]
+    
+    def cleanup(self):
+        """Explicitly cleanup resources"""
+        with self.lock:
+            if self._cleaned_up:
+                return  # Already cleaned up
+            
+            self.cache.clear()
+            if self.pdf_bytes_io is not None:
+                try:
+                    self.pdf_bytes_io.close()
+                except Exception:
+                    pass
+                self.pdf_bytes_io = None
+            self._cleaned_up = True
+    
+    def __del__(self):
+        """Ensure resources are cleaned up on garbage collection"""
+        try:
+            self.cleanup()
+        except Exception:
+            pass
+
+
+
 
 
 class RAGFlowPdfParser:
@@ -88,6 +191,7 @@ class RAGFlowPdfParser:
         try:
             pip_install_torch()
             import torch.cuda
+
             if torch.cuda.is_available():
                 self.updown_cnt_mdl.set_param({"device": "cuda"})
         except Exception:
@@ -192,13 +296,144 @@ class RAGFlowPdfParser:
                     return False
         return True
 
-    def _table_transformer_job(self, ZM):
+    # If the 0° combined score exceeds this threshold we skip 90°/270° trials.
+    # combined_score ≈ avg_confidence × (1 + 0.1 × min(regions, 50)/50)
+    # A threshold of 1.0 corresponds to avg_confidence ≈ 0.95+ with ≥ 25 text
+    # regions — high enough to be confident the orientation is already correct,
+    # yet low enough to still detect truly sideways tables (which typically
+    # score 0.3–0.7 at 0°).
+    ORIENTATION_SKIP_THRESHOLD = 1.0
+
+    def _evaluate_table_orientation(self, table_img, sample_ratio=0.3):
+        """
+        Evaluate the best rotation orientation for a table image.
+
+        First evaluates the original (0°) orientation.  If the OCR
+        confidence already exceeds ``ORIENTATION_SKIP_THRESHOLD``, the
+        remaining rotations are skipped entirely — avoiding two
+        expensive OCR calls per table.
+
+        Otherwise tests 90° and 270° as well (180° is never tested
+        as it is rarely the correct orientation).
+
+        Args:
+            table_img: PIL Image object of the table region
+            sample_ratio: Sampling ratio for quick evaluation
+
+        Returns:
+            tuple: (best_angle, best_img, confidence_scores)
+                - best_angle: Best rotation angle (0, 90, 270)
+                - best_img: Image rotated to best orientation
+                - confidence_scores: Dict of scores for each angle
+        """
+
+        # 0° is always evaluated first so we can early-exit.
+        rotations = [
+            (0, "original"),
+            (90, "rotate_90"),  # clockwise 90°
+            (270, "rotate_270"),  # clockwise 270° (counter-clockwise 90°)
+        ]
+
+        results = {}
+        best_score = -1
+        best_angle = 0
+        best_img = table_img
+
+        for angle, name in rotations:
+            # Rotate image
+            if angle == 0:
+                rotated_img = table_img
+            else:
+                # PIL's rotate is counter-clockwise, use negative angle for clockwise
+                rotated_img = table_img.rotate(-angle, expand=True)
+
+            # Convert to numpy array for OCR
+            img_array = np.array(rotated_img)
+
+            # Perform OCR detection and recognition
+            try:
+                ocr_results = self.ocr(img_array)
+
+                if ocr_results:
+                    # Calculate average confidence
+                    scores = [conf for _, (_, conf) in ocr_results]
+                    avg_score = sum(scores) / len(scores) if scores else 0
+                    total_regions = len(scores)
+
+                    # Combined score: considers both average confidence and number of regions
+                    # More regions + higher confidence = better orientation
+                    combined_score = avg_score * (1 + 0.1 * min(total_regions, 50) / 50)
+                else:
+                    avg_score = 0
+                    total_regions = 0
+                    combined_score = 0
+
+            except Exception as e:
+                logging.warning(f"OCR failed for angle {angle}: {e}")
+                avg_score = 0
+                total_regions = 0
+                combined_score = 0
+
+            # Explicitly free the numpy array immediately
+            del img_array
+
+            results[angle] = {"avg_confidence": avg_score, "total_regions": total_regions, "combined_score": combined_score}
+
+            logging.debug(f"Table orientation {angle}°: avg_conf={avg_score:.4f}, regions={total_regions}, combined={combined_score:.4f}")
+
+            if combined_score > best_score:
+                # Free previous best_img if it was a rotated copy (not the original)
+                if best_angle != 0 and best_img is not table_img:
+                    del best_img
+                best_score = combined_score
+                best_angle = angle
+                best_img = rotated_img
+            elif angle != 0 and rotated_img is not best_img:
+                # Free non-winning rotated image immediately
+                del rotated_img
+
+            # Early exit: if the 0° orientation already looks confident
+            # there is no point trying the remaining rotations.
+            if angle == 0 and combined_score >= self.ORIENTATION_SKIP_THRESHOLD:
+                logging.debug(
+                    f"0° score {combined_score:.4f} >= threshold "
+                    f"{self.ORIENTATION_SKIP_THRESHOLD}, skipping rotations"
+                )
+                break
+
+        logging.info(f"Best table orientation: {best_angle}° (score={best_score:.4f})")
+
+        return best_angle, best_img, results
+
+    def _table_transformer_job(self, ZM, auto_rotate=True):
+        """
+        Process table structure recognition.
+
+        When auto_rotate=True, the complete workflow:
+        1. Evaluate table orientation and select the best rotation angle
+        2. Use rotated image for table structure recognition (TSR)
+        3. Re-OCR the rotated image
+        4. Match new OCR results with TSR cell coordinates
+
+        Tables are processed in batches to limit peak memory usage.
+
+        Args:
+            ZM: Zoom factor
+            auto_rotate: Whether to enable auto orientation correction
+        """
         logging.debug("Table processing...")
-        imgs, pos = [], []
-        tbcnt = [0]
         MARGIN = 10
+        TSR_BATCH_SIZE = 32
         self.tb_cpns = []
+        self.table_rotations = {}  # Store rotation info for each table
+        self.rotated_table_imgs = {}  # Store rotated table images
+
         assert len(self.page_layout) == len(self.page_images)
+
+        # First pass: collect all table metadata without loading images
+        all_table_metas = []  # (page, table_index, layout, coords)
+        tbcnt = [0]
+        table_index = 0
         for p, tbls in enumerate(self.page_layout):  # for page
             tbls = [f for f in tbls if f["type"] == "table"]
             tbcnt.append(len(tbls))
@@ -210,29 +445,122 @@ class RAGFlowPdfParser:
                 top *= ZM
                 right *= ZM
                 bott *= ZM
-                pos.append((left, top))
-                imgs.append(self.page_images[p].crop((left, top, right, bott)))
+                all_table_metas.append({
+                    "page": p,
+                    "table_index": table_index,
+                    "layout": tb,
+                    "coords": (left, top, right, bott),
+                })
+                table_index += 1
 
         assert len(self.page_images) == len(tbcnt) - 1
-        if not imgs:
+        if not all_table_metas:
             return
-        recos = self.tbl_det(imgs)
-        tbcnt = np.cumsum(tbcnt)
-        for i in range(len(tbcnt) - 1):  # for page
+
+        total_tables = len(all_table_metas)
+        all_recos = [None] * total_tables
+        all_pos = [None] * total_tables
+
+        # Process tables in batches to limit peak memory
+        for batch_start in range(0, total_tables, TSR_BATCH_SIZE):
+            batch_end = min(batch_start + TSR_BATCH_SIZE, total_tables)
+            batch_metas = all_table_metas[batch_start:batch_end]
+
+            batch_imgs = []
+            batch_pos = []
+            batch_table_layouts = []
+
+            for meta in batch_metas:
+                p = meta["page"]
+                tidx = meta["table_index"]
+                tb = meta["layout"]
+                left, top, right, bott = meta["coords"]
+
+                batch_pos.append((left, top, p, tidx))
+                batch_table_layouts.append(meta)
+
+                # Crop table image
+                table_img = self.page_images[p].crop((left, top, right, bott))
+
+                if auto_rotate:
+                    logging.debug(f"Evaluating orientation for table {tidx} on page {p}")
+                    best_angle, rotated_img, rotation_scores = self._evaluate_table_orientation(table_img)
+
+                    self.table_rotations[tidx] = {
+                        "page": p,
+                        "original_pos": (left, top, right, bott),
+                        "best_angle": best_angle,
+                        "scores": rotation_scores,
+                        "rotated_size": rotated_img.size,
+                    }
+
+                    # Only keep rotated image if re-OCR is needed (angle != 0)
+                    self.rotated_table_imgs[tidx] = rotated_img
+                    batch_imgs.append(rotated_img)
+
+                    # Free the original crop if rotation produced a new image
+                    if best_angle != 0:
+                        del table_img
+                        logging.info(f"Table {tidx} on page {p}: rotated {best_angle}° for better recognition")
+                else:
+                    batch_imgs.append(table_img)
+                    self.table_rotations[tidx] = {"page": p, "original_pos": (left, top, right, bott), "best_angle": 0, "scores": {}, "rotated_size": table_img.size}
+                    self.rotated_table_imgs[tidx] = table_img
+
+            # Run TSR on this batch
+            batch_recos = self.tbl_det(batch_imgs)
+
+            # Store results
+            for i, meta in enumerate(batch_metas):
+                all_recos[meta["table_index"] - all_table_metas[0]["table_index"]] = batch_recos[i]
+                all_pos[meta["table_index"] - all_table_metas[0]["table_index"]] = batch_pos[i]
+
+            # Re-OCR rotated tables in this batch immediately, then free their images
+            if auto_rotate:
+                self._ocr_rotated_tables(ZM, batch_table_layouts, batch_recos, None)
+
+            # Free batch images and rotated images for this batch
+            del batch_imgs
+            for meta in batch_metas:
+                tidx = meta["table_index"]
+                if tidx in self.rotated_table_imgs:
+                    del self.rotated_table_imgs[tidx]
+
+            # Periodic GC to reclaim memory between batches
+            gc.collect()
+            logging.debug(f"Table batch {batch_start}-{batch_end} of {total_tables} processed, memory freed")
+
+        # Clear any remaining rotated images
+        self.rotated_table_imgs.clear()
+
+        # Build pos and recos indexed by page for TSR result processing
+        # Rebuild tbcnt as cumulative for page-based iteration
+        tbcnt_cum = np.cumsum(tbcnt)
+        # Build a mapping from flat index to (page_idx, within_page_idx)
+        flat_pos = []
+        for meta in all_table_metas:
+            flat_pos.append((meta["coords"][0], meta["coords"][1], meta["page"], meta["table_index"]))
+
+        # Process TSR results (keep original logic but handle rotated coordinates)
+        for i in range(len(tbcnt_cum) - 1):  # for page
             pg = []
-            for j, tb_items in enumerate(recos[tbcnt[i] : tbcnt[i + 1]]):  # for table
-                poss = pos[tbcnt[i] : tbcnt[i + 1]]
+            for j, reco_idx in enumerate(range(tbcnt_cum[i], tbcnt_cum[i + 1])):  # for table
+                tb_items = all_recos[reco_idx]
+                if tb_items is None:
+                    continue
+                pos_entry = flat_pos[reco_idx]
                 for it in tb_items:  # for table components
-                    it["x0"] = it["x0"] + poss[j][0]
-                    it["x1"] = it["x1"] + poss[j][0]
-                    it["top"] = it["top"] + poss[j][1]
-                    it["bottom"] = it["bottom"] + poss[j][1]
-                    for n in ["x0", "x1", "top", "bottom"]:
-                        it[n] /= ZM
-                    it["top"] += self.page_cum_height[i]
-                    it["bottom"] += self.page_cum_height[i]
-                    it["pn"] = i
+                    # TSR coordinates are relative to rotated image, need to record
+                    it["x0_rotated"] = it["x0"]
+                    it["x1_rotated"] = it["x1"]
+                    it["top_rotated"] = it["top"]
+                    it["bottom_rotated"] = it["bottom"]
+
+                    # For rotated tables, coordinate transformation to page space requires rotation
+                    # Since we already re-OCR'd on rotated image, keep simple processing here
+                    it["pn"] = pos_entry[2]  # page number
                     it["layoutno"] = j
+                    it["table_index"] = pos_entry[3]  # table index
                     pg.append(it)
             self.tb_cpns.extend(pg)
 
@@ -245,8 +573,9 @@ class RAGFlowPdfParser:
         headers = gather(r".*header$")
         rows = gather(r".* (row|header)")
         spans = gather(r".*spanning")
-        clmns = sorted([r for r in self.tb_cpns if re.match(r"table column$", r["label"])], key=lambda x: (x["pn"], x["layoutno"], x["x0"]))
+        clmns = sorted([r for r in self.tb_cpns if re.match(r"table column$", r["label"])], key=lambda x: (x["pn"], x["layoutno"], x["x0_rotated"] if "x0_rotated" in x else x["x0"]))
         clmns = Recognizer.layouts_cleanup(self.boxes, clmns, 5, 0.5)
+
         for b in self.boxes:
             if b.get("layout_type", "") != "table":
                 continue
@@ -278,7 +607,121 @@ class RAGFlowPdfParser:
                 b["H_right"] = spans[ii]["x1"]
                 b["SP"] = ii
 
+        del self.tb_cpns
+        del self.table_rotations
+
+    def _ocr_rotated_tables(self, ZM, table_layouts, tsr_results, tbcnt):
+        """
+        Re-OCR rotated table images and update self.boxes.
+
+        Args:
+            ZM: Zoom factor
+            table_layouts: List of table layout info
+            tsr_results: TSR recognition results
+            tbcnt: Cumulative table count per page (unused, kept for API compat)
+        """
+        for tbl_info in table_layouts:
+            table_index = tbl_info["table_index"]
+            page = tbl_info["page"]
+            layout = tbl_info["layout"]
+            left, top, right, bott = tbl_info["coords"]
+
+            rotation_info = self.table_rotations.get(table_index, {})
+            best_angle = rotation_info.get("best_angle", 0)
+
+            # Get the rotated table image
+            rotated_img = self.rotated_table_imgs.get(table_index)
+            if rotated_img is None:
+                continue
+
+            # If table was rotated, re-OCR the rotated image
+            if best_angle != 0:
+                logging.info(f"Re-OCR table {table_index} on page {page} with rotation {best_angle}°")
+
+                # Perform OCR on rotated image
+                img_array = np.array(rotated_img)
+                ocr_results = self.ocr(img_array)
+                # Explicitly free the numpy array immediately after OCR
+                del img_array
+
+                if not ocr_results:
+                    logging.warning(f"No OCR results for rotated table {table_index}")
+                    continue
+
+                # Remove original text boxes from this table region in self.boxes
+                # Table region is defined by layout's x0, top, x1, bottom
+                table_x0 = layout["x0"]
+                table_top = layout["top"]
+                table_x1 = layout["x1"]
+                table_bottom = layout["bottom"]
+
+                # Filter out original boxes within the table region
+                original_box_count = len(self.boxes)
+                self.boxes = [
+                    b
+                    for b in self.boxes
+                    if not (
+                        b.get("page_number") == page + self.page_from
+                        and b.get("layout_type") == "table"
+                        and b["x0"] >= table_x0 - 5
+                        and b["x1"] <= table_x1 + 5
+                        and b["top"] >= table_top - 5
+                        and b["bottom"] <= table_bottom + 5
+                    )
+                ]
+                removed_count = original_box_count - len(self.boxes)
+                logging.debug(f"Removed {removed_count} original boxes from table {table_index}")
+
+                # Add new OCR results to self.boxes
+                # OCR coordinates are relative to rotated image, need to preserve
+                rotated_width, rotated_height = rotated_img.size
+
+                for bbox, (text, conf) in ocr_results:
+                    if conf < 0.5:  # Filter low confidence results
+                        continue
+
+                    # bbox format: [[x1,y1], [x2,y2], [x3,y3], [x4,y4]]
+                    x_coords = [p[0] for p in bbox]
+                    y_coords = [p[1] for p in bbox]
+
+                    # Coordinates in rotated image
+                    box_x0 = min(x_coords) / ZM
+                    box_x1 = max(x_coords) / ZM
+                    box_top = min(y_coords) / ZM
+                    box_bottom = max(y_coords) / ZM
+
+                    # Create new box, mark as from rotated table
+                    new_box = {
+                        "text": text,
+                        "x0": box_x0 + table_x0,  # Coordinates relative to page
+                        "x1": box_x1 + table_x0,
+                        "top": box_top + table_top + self.page_cum_height[page],
+                        "bottom": box_bottom + table_top + self.page_cum_height[page],
+                        "page_number": page + self.page_from,
+                        "layout_type": "table",
+                        "layoutno": f"table-{table_index}",
+                        "_rotated": True,
+                        "_rotation_angle": best_angle,
+                        "_table_index": table_index,
+                        # Save original coordinates in rotated image for table reconstruction
+                        "_rotated_x0": box_x0,
+                        "_rotated_x1": box_x1,
+                        "_rotated_top": box_top,
+                        "_rotated_bottom": box_bottom,
+                    }
+                    self.boxes.append(new_box)
+
+                logging.info(f"Added {len(ocr_results)} OCR results from rotated table {table_index}")
+
     def __ocr(self, pagenum, img, chars, ZM=3, device_id: int | None = None):
+        # Free up GPU memory before OCR processing
+        try:
+            import torch
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
+        
         start = timer()
         bxs = self.ocr.detect(np.array(img), device_id)
         logging.info(f"__ocr detecting boxes of a image cost ({timer() - start}s)")
@@ -345,8 +788,34 @@ class RAGFlowPdfParser:
 
     def _layouts_rec(self, ZM, drop=True):
         assert len(self.page_images) == len(self.boxes)
-        self.boxes, self.page_layout = self.layouter(self.page_images, self.boxes, ZM, drop=drop)
-        # cumlative Y
+        # self.boxes, self.page_layout = self.layouter(self.page_images, self.boxes, ZM, drop=drop)
+        batch_size = 10
+        new_boxes = []
+        new_layouts = []
+        for i in range(0, len(self.page_images), batch_size):
+            end = min(i + batch_size, len(self.page_images))
+            batch_images = self.page_images[i:end]
+            batch_boxes_in = self.boxes[i:end]
+            b_out, l_out = self.layouter(batch_images, batch_boxes_in, ZM, drop=drop)
+            
+            # Fix page_number: layouter uses batch-local indices (0, 1, 2, ...)
+            # but we need global page numbers (1-based)
+            for box in b_out:
+                if "page_number" in box:
+                    # Only update newly added boxes (figures/tables lack text)
+                    # Existing OCR boxes (have text) already have correct global page_number
+                    if not box.get("text"):
+                        box["page_number"] += i + 1
+            
+            for page_idx, page_layouts in enumerate(l_out):
+                for layout in page_layouts:
+                    if "page_number" in layout:
+                        layout["page_number"] += i + 1
+            
+            new_boxes.extend(b_out)
+            new_layouts.extend(l_out)
+        self.boxes = new_boxes
+        self.page_layout = new_layouts        # cumlative Y
         for i in range(len(self.boxes)):
             self.boxes[i]["top"] += self.page_cum_height[self.boxes[i]["page_number"] - 1]
             self.boxes[i]["bottom"] += self.page_cum_height[self.boxes[i]["page_number"] - 1]
@@ -408,10 +877,8 @@ class RAGFlowPdfParser:
             page_cols[pg] = best_k
             logging.info(f"[Page {pg}] best_score={best_score:.2f}, best_k={best_k}")
 
-
         global_cols = Counter(page_cols.values()).most_common(1)[0][0]
         logging.info(f"Global column_num decided by majority: {global_cols}")
-
 
         for pg, bxs in by_page.items():
             if not bxs:
@@ -1051,8 +1518,6 @@ class RAGFlowPdfParser:
             with sys.modules[LOCK_KEY_pdfplumber]:
                 with pdfplumber.open(fnm) if isinstance(fnm, str) else pdfplumber.open(BytesIO(fnm)) as pdf:
                     self.pdf = pdf
-                    self.page_images = [p.to_image(resolution=72 * zoomin, antialias=True).annotated for i, p in enumerate(self.pdf.pages[page_from:page_to])]
-
                     try:
                         self.page_chars = [[c for c in page.dedupe_chars().chars if self._has_color(c)] for page in self.pdf.pages[page_from:page_to]]
                     except Exception as e:
@@ -1060,6 +1525,8 @@ class RAGFlowPdfParser:
                         self.page_chars = [[] for _ in range(page_to - page_from)]  # If failed to extract, using empty list instead.
 
                     self.total_page = len(self.pdf.pages)
+            
+            self.page_images = LazyImageList(fnm, zoomin, page_from, page_to)
 
         except Exception:
             logging.exception("RAGFlowPdfParser __images__")
@@ -1083,6 +1550,10 @@ class RAGFlowPdfParser:
 
         except Exception as e:
             logging.warning(f"Outlines exception: {e}")
+
+        # self.pdf was only used for outlines/chars extraction and is now closed;
+        # clear the reference to allow GC of any retained data.
+        self.pdf = None
 
         if not self.outlines:
             logging.warning("Miss outlines")
@@ -1119,45 +1590,47 @@ class RAGFlowPdfParser:
                 callback((i + 1) * 0.6 / len(self.page_images))
 
         async def __img_ocr_launcher():
-            def __ocr_preprocess():
-                chars = self.page_chars[i] if not self.is_english else []
-                self.mean_height.append(np.median(sorted([c["height"] for c in chars])) if chars else 0)
-                self.mean_width.append(np.median(sorted([c["width"] for c in chars])) if chars else 8)
-                self.page_cum_height.append(img.size[1] / zoomin)
-                return chars
-
             if self.parallel_limiter:
-                tasks = []
+                batch_size = 10
+                for start_idx in range(0, len(self.page_images), batch_size):
+                    tasks = []
+                    end_idx = min(start_idx + batch_size, len(self.page_images))
+                    
+                    for i in range(start_idx, end_idx):
+                        img = self.page_images[i]
+                        chars = self.page_chars[i] if not self.is_english else []
+                        self.mean_height.append(np.median(sorted([c["height"] for c in chars])) if chars else 0)
+                        self.mean_width.append(np.median(sorted([c["width"] for c in chars])) if chars else 8)
+                        self.page_cum_height.append(img.size[1] / zoomin)
 
-                for i, img in enumerate(self.page_images):
-                    chars = __ocr_preprocess()
+                        semaphore = self.parallel_limiter[i % settings.PARALLEL_DEVICES]
 
-                    semaphore = self.parallel_limiter[i % settings.PARALLEL_DEVICES]
+                        async def wrapper(i=i, img=img, chars=chars, semaphore=semaphore):
+                            await __img_ocr(
+                                i,
+                                i % settings.PARALLEL_DEVICES,
+                                img,
+                                chars,
+                                semaphore,
+                            )
+                        tasks.append(asyncio.create_task(wrapper()))
+                        await asyncio.sleep(0)
 
-                    async def wrapper(i=i, img=img, chars=chars, semaphore=semaphore):
-                        await __img_ocr(
-                            i,
-                            i % settings.PARALLEL_DEVICES,
-                            img,
-                            chars,
-                            semaphore,
-                        )
-
-                    tasks.append(asyncio.create_task(wrapper()))
-                    await asyncio.sleep(0)
-
-                try:
-                    await asyncio.gather(*tasks, return_exceptions=False)
-                except Exception as e:
-                    logging.error(f"Error in OCR: {e}")
-                    for t in tasks:
-                        t.cancel()
-                    await asyncio.gather(*tasks, return_exceptions=True)
-                    raise
-
+                    try:
+                        await asyncio.gather(*tasks, return_exceptions=False)
+                    except Exception as e:
+                        logging.error(f"Error in OCR: {e}")
+                        for t in tasks:
+                            t.cancel()
+                        await asyncio.gather(*tasks, return_exceptions=True)
+                        raise
             else:
-                for i, img in enumerate(self.page_images):
-                    chars = __ocr_preprocess()
+                for i in range(len(self.page_images)):
+                    img = self.page_images[i]
+                    chars = self.page_chars[i] if not self.is_english else []
+                    self.mean_height.append(np.median(sorted([c["height"] for c in chars])) if chars else 0)
+                    self.mean_width.append(np.median(sorted([c["width"] for c in chars])) if chars else 8)
+                    self.page_cum_height.append(img.size[1] / zoomin)
                     await __img_ocr(i, 0, img, chars, None)
 
         start = timer()
@@ -1169,18 +1642,40 @@ class RAGFlowPdfParser:
         if not self.is_english and not any([c for c in self.page_chars]) and self.boxes:
             bxes = [b for bxs in self.boxes for b in bxs]
             self.is_english = re.search(r"[ \na-zA-Z0-9,/¸;:'\[\]\(\)!@#$%^&*\"?<>._-]{30,}", "".join([b["text"] for b in random.choices(bxes, k=min(30, len(bxes)))]))
+        
+        del self.page_chars
+        del self.lefted_chars
 
         logging.debug(f"Is it English: {self.is_english}")
 
         self.page_cum_height = np.cumsum(self.page_cum_height)
         assert len(self.page_cum_height) == len(self.page_images) + 1
         if len(self.boxes) == 0 and zoomin < 9:
+            # Cleanup old LazyImageList before retry to prevent memory leak
+            if hasattr(self.page_images, 'cleanup'):
+                self.page_images.cleanup()
             self.__images__(fnm, zoomin * 3, page_from, page_to, callback)
 
-    def __call__(self, fnm, need_image=True, zoomin=3, return_html=False):
+    def __call__(self, fnm, need_image=True, zoomin=3, return_html=False, auto_rotate_tables=None):
+        """
+        Parse a PDF file.
+
+        Args:
+            fnm: PDF file path or binary content
+            need_image: Whether to extract images
+            zoomin: Zoom factor
+            return_html: Whether to return tables in HTML format
+            auto_rotate_tables: Whether to enable auto orientation correction for tables.
+                               None: Use TABLE_AUTO_ROTATE env var setting (default: True)
+                               True: Enable auto orientation correction
+                               False: Disable auto orientation correction
+        """
+        if auto_rotate_tables is None:
+            auto_rotate_tables = os.getenv("TABLE_AUTO_ROTATE", "true").lower() in ("true", "1", "yes")
+
         self.__images__(fnm, zoomin)
         self._layouts_rec(zoomin)
-        self._table_transformer_job(zoomin)
+        self._table_transformer_job(zoomin, auto_rotate=auto_rotate_tables)
         self._text_merge()
         self._concat_downward()
         self._filter_forpages()
@@ -1198,8 +1693,11 @@ class RAGFlowPdfParser:
         if callback:
             callback(0.63, "Layout analysis ({:.2f}s)".format(timer() - start))
 
+        # Read table auto-rotation setting from environment variable
+        auto_rotate_tables = os.getenv("TABLE_AUTO_ROTATE", "true").lower() in ("true", "1", "yes")
+
         start = timer()
-        self._table_transformer_job(zoomin)
+        self._table_transformer_job(zoomin, auto_rotate=auto_rotate_tables)
         if callback:
             callback(0.83, "Table analysis ({:.2f}s)".format(timer() - start))
 
@@ -1358,18 +1856,26 @@ class RAGFlowPdfParser:
                 logging.warning(f"Base page index {pns[0]} out of range for {page_count} pages during crop; skipping this segment.")
                 continue
 
-            imgs.append(self.page_images[pns[0]].crop((left * ZM, top * ZM, right * ZM, min(bottom, self.page_images[pns[0]].size[1]))))
+            # Cache page image reference to avoid multiple accesses
+            page_img = self.page_images[pns[0]]
+            page_height = page_img.size[1]
+            
+            imgs.append(page_img.crop((left * ZM, top * ZM, right * ZM, min(bottom, page_height))))
             if 0 < ii < len(poss) - 1:
-                positions.append((pns[0] + self.page_from, left, right, top, min(bottom, self.page_images[pns[0]].size[1]) / ZM))
-            bottom -= self.page_images[pns[0]].size[1]
+                positions.append((pns[0] + self.page_from, left, right, top, min(bottom, page_height) / ZM))
+            bottom -= page_height
             for pn in pns[1:]:
                 if not (0 <= pn < page_count):
                     logging.warning(f"Page index {pn} out of range for {page_count} pages during crop; skipping this page.")
                     continue
-                imgs.append(self.page_images[pn].crop((left * ZM, 0, right * ZM, min(bottom, self.page_images[pn].size[1]))))
+                # Cache page image reference
+                pn_img = self.page_images[pn]
+                pn_height = pn_img.size[1]
+                
+                imgs.append(pn_img.crop((left * ZM, 0, right * ZM, min(bottom, pn_height))))
                 if 0 < ii < len(poss) - 1:
-                    positions.append((pn + self.page_from, left, right, 0, min(bottom, self.page_images[pn].size[1]) / ZM))
-                bottom -= self.page_images[pn].size[1]
+                    positions.append((pn + self.page_from, left, right, 0, min(bottom, pn_height) / ZM))
+                bottom -= pn_height
 
         if not imgs:
             if need_position:
@@ -1491,10 +1997,7 @@ class VisionParser(RAGFlowPdfParser):
 
             if text:
                 width, height = self.page_images[idx].size
-                all_docs.append((
-                    text,
-                    f"@@{pdf_page_num + 1}\t{0.0:.1f}\t{width / zoomin:.1f}\t{0.0:.1f}\t{height / zoomin:.1f}##"
-                ))
+                all_docs.append((text, f"@@{pdf_page_num + 1}\t{0.0:.1f}\t{width / zoomin:.1f}\t{0.0:.1f}\t{height / zoomin:.1f}##"))
         return all_docs, []
 
 

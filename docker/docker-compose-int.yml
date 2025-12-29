@@ -1,0 +1,80 @@
+services:
+  es01:
+    image: elasticsearch:8.11.3
+    container_name: ragflow-es-int
+    environment:
+      - node.name=es01
+      - ELASTIC_PASSWORD=${ELASTIC_PASSWORD:-infini_rag_flow}
+      - bootstrap.memory_lock=false
+      - discovery.type=single-node
+      - xpack.security.enabled=true
+      - xpack.security.http.ssl.enabled=false
+      - xpack.security.transport.ssl.enabled=false
+    ports:
+      - ${ES_PORT:-1200}:9200
+    networks:
+      - ragflow_int
+    healthcheck:
+      test: ["CMD-SHELL", "curl -s http://localhost:9200 || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 24
+
+  mysql:
+    image: mysql:8.0.39
+    container_name: ragflow-mysql-int
+    environment:
+      - MYSQL_ROOT_PASSWORD=${MYSQL_PASSWORD:-infini_rag_flow}
+    command:
+      --max_connections=1000
+      --character-set-server=utf8mb4
+      --collation-server=utf8mb4_unicode_ci
+      --default-authentication-plugin=mysql_native_password
+      --init-file /data/application/init.sql
+    ports:
+      - ${MYSQL_PORT:-5455}:3306
+    volumes:
+      - ./init.sql:/data/application/init.sql
+    networks:
+      - ragflow_int
+    healthcheck:
+      test: ["CMD", "mysqladmin" ,"ping", "-uroot", "-p${MYSQL_PASSWORD:-infini_rag_flow}"]
+      interval: 5s
+      timeout: 5s
+      retries: 24
+
+  minio:
+    image: quay.io/minio/minio:RELEASE.2024-01-18T22-51-28Z
+    container_name: ragflow-minio-int
+    command: ["server", "--console-address", ":9001", "/data"]
+    ports:
+      - ${MINIO_PORT:-9000}:9000
+      - ${MINIO_CONSOLE_PORT:-9001}:9001
+    environment:
+      - MINIO_ROOT_USER=${MINIO_USER:-minioadmin}
+      - MINIO_ROOT_PASSWORD=${MINIO_PASSWORD:-minioadmin}
+    networks:
+      - ragflow_int
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 5s
+      timeout: 5s
+      retries: 24
+
+  redis:
+    image: valkey/valkey:8
+    container_name: ragflow-redis-int
+    command: ["redis-server", "--requirepass", "${REDIS_PASSWORD:-infini_rag_flow}"]
+    ports:
+      - ${REDIS_PORT:-6379}:6379
+    networks:
+      - ragflow_int
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD:-infini_rag_flow}", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 24
+
+networks:
+  ragflow_int:
+    driver: bridge

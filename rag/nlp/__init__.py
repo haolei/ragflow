@@ -24,11 +24,34 @@ import copy
 import roman_numbers as r
 from word2number import w2n
 from cn2an import cn2an
+from io import BytesIO
 from PIL import Image
 
 import chardet
 
 __all__ = ['rag_tokenizer']
+
+
+def _compress_image(img):
+    """Compress a PIL Image to JPEG bytes to reduce memory footprint.
+
+    Raw PIL Images consume ~3MB each (full-width page crop at 3x zoom).
+    JPEG encoding reduces this to ~100-200KB, preventing OOM when
+    thousands of chunk images accumulate simultaneously.
+    The downstream ``image2id`` already handles both PIL Images and raw
+    bytes, so this is a transparent optimization.
+    """
+    if img is None or isinstance(img, bytes):
+        return img
+    try:
+        with BytesIO() as buf:
+            if img.mode in ("RGBA", "P"):
+                img = img.convert("RGB")
+            img.save(buf, format="JPEG")
+            img.close()
+            return buf.getvalue()
+    except Exception:
+        return img
 
 all_codecs = [
     'utf-8', 'gb2312', 'gbk', 'utf_16', 'ascii', 'big5', 'big5hkscs',
@@ -298,7 +321,8 @@ def tokenize_chunks(chunks, doc, eng, pdf_parser=None, child_delimiters_pattern=
         d = copy.deepcopy(doc)
         if pdf_parser:
             try:
-                d["image"], poss = pdf_parser.crop(ck, need_position=True)
+                img, poss = pdf_parser.crop(ck, need_position=True)
+                d["image"] = _compress_image(img)
                 add_positions(d, poss)
                 ck = pdf_parser.remove_tag(ck)
             except NotImplementedError:
@@ -324,7 +348,7 @@ def tokenize_chunks_with_images(chunks, doc, eng, images, child_delimiters_patte
             continue
         logging.debug("-- {}".format(ck))
         d = copy.deepcopy(doc)
-        d["image"] = image
+        d["image"] = _compress_image(image)
         add_positions(d, [[ii]*5])
         if child_delimiters_pattern:
             d["mom_with_weight"] = ck
@@ -341,13 +365,15 @@ def tokenize_table(tbls, doc, eng, batch_size=10):
     for (img, rows), poss in tbls:
         if not rows:
             continue
+        # Compress the table image once; reuse for all row batches
+        compressed_img = _compress_image(img) if img else None
         if isinstance(rows, str):
             d = copy.deepcopy(doc)
             tokenize(d, rows, eng)
             d["content_with_weight"] = rows
             d["doc_type_kwd"] = "table"
-            if img:
-                d["image"] = img
+            if compressed_img:
+                d["image"] = compressed_img
                 if d["content_with_weight"].find("<tr>") < 0:
                     d["doc_type_kwd"] = "image"
             if poss:
@@ -360,8 +386,8 @@ def tokenize_table(tbls, doc, eng, batch_size=10):
             r = de.join(rows[i:i + batch_size])
             tokenize(d, r, eng)
             d["doc_type_kwd"] = "table"
-            if img:
-                d["image"] = img
+            if compressed_img:
+                d["image"] = compressed_img
                 if d["content_with_weight"].find("<tr>") < 0:
                     d["doc_type_kwd"] = "image"
             add_positions(d, poss)

@@ -571,6 +571,10 @@ async def run_graphrag():
     if not kb_id:
         return get_error_data_result(message='Lack of "KB ID"')
 
+    # New parameters for selective processing
+    doc_ids = req.get("doc_ids", [])  # Optional: specific doc IDs to process
+    force = req.get("force", False)    # Optional: force re-processing of finished docs
+
     ok, kb = KnowledgebaseService.get_by_id(kb_id)
     if not ok:
         return get_error_data_result(message="Invalid Knowledgebase ID")
@@ -584,19 +588,16 @@ async def run_graphrag():
         if task and task.progress not in [-1, 1]:
             return get_error_data_result(message=f"Task {task_id} in progress with status {task.progress}. A Graph Task is already running.")
 
-    documents, _ = DocumentService.get_by_kb_id(
-        kb_id=kb_id,
-        page_number=0,
-        items_per_page=0,
-        orderby="create_time",
-        desc=False,
-        keywords="",
-        run_status=[],
-        types=[],
-        suffix=[],
-    )
+    # Use new method to get documents based on processing status
+    documents = DocumentService.get_docs_for_graphrag(kb_id, doc_ids=doc_ids if doc_ids else None, force=force)
+    
     if not documents:
-        return get_error_data_result(message=f"No documents in Knowledgebase {kb_id}")
+        if doc_ids:
+            return get_error_data_result(message=f"No unprocessed documents found for specified doc_ids in Knowledgebase {kb_id}")
+        elif force:
+            return get_error_data_result(message=f"No documents in Knowledgebase {kb_id}")
+        else:
+            return get_error_data_result(message=f"No unprocessed documents in Knowledgebase {kb_id}. Use force=true to reprocess.")
 
     sample_document = documents[0]
     document_ids = [document["id"] for document in documents]
@@ -606,7 +607,7 @@ async def run_graphrag():
     if not KnowledgebaseService.update_by_id(kb.id, {"graphrag_task_id": task_id}):
         logging.warning(f"Cannot save graphrag_task_id for kb {kb_id}")
 
-    return get_json_result(data={"graphrag_task_id": task_id})
+    return get_json_result(data={"graphrag_task_id": task_id, "doc_count": len(document_ids)})
 
 
 @manager.route("/trace_graphrag", methods=["GET"])  # noqa: F821
@@ -640,6 +641,10 @@ async def run_raptor():
     if not kb_id:
         return get_error_data_result(message='Lack of "KB ID"')
 
+    # New parameters for selective processing
+    doc_ids = req.get("doc_ids", [])  # Optional: specific doc IDs to process
+    force = req.get("force", False)    # Optional: force re-processing of finished docs
+
     ok, kb = KnowledgebaseService.get_by_id(kb_id)
     if not ok:
         return get_error_data_result(message="Invalid Knowledgebase ID")
@@ -653,19 +658,16 @@ async def run_raptor():
         if task and task.progress not in [-1, 1]:
             return get_error_data_result(message=f"Task {task_id} in progress with status {task.progress}. A RAPTOR Task is already running.")
 
-    documents, _ = DocumentService.get_by_kb_id(
-        kb_id=kb_id,
-        page_number=0,
-        items_per_page=0,
-        orderby="create_time",
-        desc=False,
-        keywords="",
-        run_status=[],
-        types=[],
-        suffix=[],
-    )
+    # Use new method to get documents based on processing status
+    documents = DocumentService.get_docs_for_raptor(kb_id, doc_ids=doc_ids if doc_ids else None, force=force)
+    
     if not documents:
-        return get_error_data_result(message=f"No documents in Knowledgebase {kb_id}")
+        if doc_ids:
+            return get_error_data_result(message=f"No unprocessed documents found for specified doc_ids in Knowledgebase {kb_id}")
+        elif force:
+            return get_error_data_result(message=f"No documents in Knowledgebase {kb_id}")
+        else:
+            return get_error_data_result(message=f"No unprocessed documents in Knowledgebase {kb_id}. Use force=true to reprocess.")
 
     sample_document = documents[0]
     document_ids = [document["id"] for document in documents]
@@ -675,7 +677,7 @@ async def run_raptor():
     if not KnowledgebaseService.update_by_id(kb.id, {"raptor_task_id": task_id}):
         logging.warning(f"Cannot save raptor_task_id for kb {kb_id}")
 
-    return get_json_result(data={"raptor_task_id": task_id})
+    return get_json_result(data={"raptor_task_id": task_id, "doc_count": len(document_ids)})
 
 
 @manager.route("/trace_raptor", methods=["GET"])  # noqa: F821

@@ -44,6 +44,10 @@ cl100k_base.tiktoken
 chrome*
 huggingface.co/
 nltk_data/
+uv-x86_64-unknown-linux-gnu.tar.gz
+
+# Exclude large database dump files
+go-api-proxy/db_dump.sql
 
 # Exclude hash-like temporary files like 9b5ad71b2ce5302211f9c61530b329a4922fc6a4
 *[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]*
@@ -198,3 +202,5 @@ backup
 
 
 .hypothesis
+
+go-api-proxy/db_dump.sql

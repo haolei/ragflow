@@ -758,6 +758,12 @@ class Knowledgebase(DataBaseModel):
     raptor_task_finish_at = DateTimeField(null=True)
     mindmap_task_id = CharField(max_length=32, null=True, help_text="Mindmap task ID", index=True)
     mindmap_task_finish_at = DateTimeField(null=True)
+    
+    # cuGraph distributed tasks
+    merge_task_id = CharField(max_length=32, null=True, help_text="cuGraph merge task ID", index=True)
+    merge_task_finish_at = DateTimeField(null=True)
+    community_task_id = CharField(max_length=32, null=True, help_text="cuGraph community report task ID", index=True)
+    community_task_finish_at = DateTimeField(null=True)
 
     status = CharField(max_length=1, null=True, help_text="is it validate(0: wasted, 1: validate)", default="1", index=True)
 
@@ -793,8 +799,31 @@ class Document(DataBaseModel):
     run = CharField(max_length=1, null=True, help_text="start to run processing or cancel.(1: run it; 2: cancel)", default="0", index=True)
     status = CharField(max_length=1, null=True, help_text="is it validate(0: wasted, 1: validate)", default="1", index=True)
 
+    # GraphRAG processing status: pending, processing, finished, failed
+    graphrag_status = CharField(max_length=20, null=True, default=None, index=True)
+    graphrag_processed_at = DateTimeField(null=True, index=True)
+
+    # RAPTOR processing status: pending, processing, finished, failed
+    raptor_status = CharField(max_length=20, null=True, default=None, index=True)
+    raptor_processed_at = DateTimeField(null=True, index=True)
+
+    # GraphRAG merge status (for cuGraph): pending, processing, finished, failed
+    graph_merge_status = CharField(max_length=20, null=True, default=None, index=True)
+    graph_merge_processed_at = DateTimeField(null=True, index=True)
+
     class Meta:
         db_table = "document"
+
+
+class CommunityReportVersion(DataBaseModel):
+    """Tracks versioning for community reports to ensure search consistency."""
+    id = CharField(max_length=32, primary_key=True)
+    kb_id = CharField(max_length=32, null=False, index=True)
+    version = IntegerField(default=0, index=True)
+    status = CharField(max_length=20, default='building', index=True)  # 'building', 'active'
+    
+    class Meta:
+        db_table = "community_report_version"
 
 
 class File(DataBaseModel):
@@ -1339,7 +1368,7 @@ def migrate_db():
     except Exception:
         pass
     try:
-        migrate(migrator.add_column("knowledgebase", "graphrag_task_id", CharField(max_length=32, null=True, help_text="Gragh RAG task ID", index=True)))
+        migrate(migrator.add_column("knowledgebase", "graphrag_task_id", CharField(max_length=32, null=True, help_text="Graph RAG task ID", index=True)))
     except Exception:
         pass
     try:
@@ -1351,7 +1380,7 @@ def migrate_db():
     except Exception:
         pass
     try:
-        migrate(migrator.add_column("knowledgebase", "raptor_task_finish_at", CharField(null=True)))
+        migrate(migrator.add_column("knowledgebase", "raptor_task_finish_at", DateTimeField(null=True)))
     except Exception:
         pass
     try:
@@ -1359,7 +1388,7 @@ def migrate_db():
     except Exception:
         pass
     try:
-        migrate(migrator.add_column("knowledgebase", "mindmap_task_finish_at", CharField(null=True)))
+        migrate(migrator.add_column("knowledgebase", "mindmap_task_finish_at", DateTimeField(null=True)))
     except Exception:
         pass
     try:
@@ -1414,6 +1443,49 @@ def migrate_db():
         pass
     try:
         migrate(migrator.add_column("evaluation_datasets", "status", IntegerField(null=False, default=1)))
+    except Exception:
+        pass
+    # cuGraph distributed task fields
+    try:
+        migrate(migrator.add_column("knowledgebase", "merge_task_id", CharField(max_length=32, null=True, help_text="cuGraph merge task ID", index=True)))
+    except Exception:
+        pass
+    try:
+        migrate(migrator.add_column("knowledgebase", "merge_task_finish_at", DateTimeField(null=True)))
+    except Exception:
+        pass
+    try:
+        migrate(migrator.add_column("knowledgebase", "community_task_id", CharField(max_length=32, null=True, help_text="cuGraph community report task ID", index=True)))
+    except Exception:
+        pass
+    try:
+        migrate(migrator.add_column("knowledgebase", "community_task_finish_at", DateTimeField(null=True)))
+    except Exception:
+        pass
+
+    # Document-level GraphRAG/RAPTOR status tracking
+    try:
+        migrate(migrator.add_column("document", "graphrag_status", CharField(max_length=20, null=True, default=None, index=True)))
+    except Exception:
+        pass
+    try:
+        migrate(migrator.add_column("document", "graphrag_processed_at", DateTimeField(null=True, index=True)))
+    except Exception:
+        pass
+    try:
+        migrate(migrator.add_column("document", "raptor_status", CharField(max_length=20, null=True, default=None, index=True)))
+    except Exception:
+        pass
+    try:
+        migrate(migrator.add_column("document", "raptor_processed_at", DateTimeField(null=True, index=True)))
+    except Exception:
+        pass
+    try:
+        migrate(migrator.add_column("document", "graph_merge_status", CharField(max_length=20, null=True, default=None, index=True)))
+    except Exception:
+        pass
+    try:
+        migrate(migrator.add_column("document", "graph_merge_processed_at", DateTimeField(null=True, index=True)))
     except Exception:
         pass
 

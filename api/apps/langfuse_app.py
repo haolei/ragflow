@@ -42,9 +42,12 @@ async def set_api_key():
         host=host,
     )
 
-    langfuse = Langfuse(public_key=langfuse_keys["public_key"], secret_key=langfuse_keys["secret_key"], host=langfuse_keys["host"])
-    if not langfuse.auth_check():
-        return get_error_data_result(message="Invalid Langfuse keys")
+    try:
+        langfuse = Langfuse(public_key=langfuse_keys["public_key"], secret_key=langfuse_keys["secret_key"], host=langfuse_keys["host"])
+        if not langfuse.auth_check():
+            return get_error_data_result(message="Invalid Langfuse keys")
+    except Exception as e:
+        return get_error_data_result(message=f"Failed to connect to Langfuse: {e}")
 
     langfuse_entry = TenantLangfuseService.filter_by_tenant(tenant_id=current_user_id)
     with DB.atomic():

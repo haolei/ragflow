@@ -29,12 +29,36 @@ from rag.nlp import rag_tokenizer, search
 from rag.utils.redis_conn import REDIS_CONN
 from common import settings
 from common.doc_store.doc_store_base import OrderByExpr
+from pathlib import Path
+
+class NumpyEncoder(json.JSONEncoder):
+    def default(self, obj):
+        if isinstance(obj, np.ndarray):
+            return obj.tolist()
+        return super().default(obj)
 
 GRAPH_FIELD_SEP = "<SEP>"
 
 ErrorHandlerFn = Callable[[BaseException | None, str | None, dict | None], None]
 
-chat_limiter = asyncio.Semaphore(int(os.environ.get("MAX_CONCURRENT_CHATS", 10)))
+class LoopBoundSemaphore:
+    def __init__(self, value=1):
+        self._value = value
+        self._semaphores = {} 
+
+    def _get_semaphore(self):
+        loop = asyncio.get_running_loop()
+        if loop not in self._semaphores:
+            self._semaphores[loop] = asyncio.Semaphore(self._value)
+        return self._semaphores[loop]
+
+    async def __aenter__(self):
+        await self._get_semaphore().acquire()
+
+    async def __aexit__(self, exc_type, exc, tb):
+        self._get_semaphore().release()
+
+chat_limiter = LoopBoundSemaphore(int(os.environ.get("MAX_CONCURRENT_CHATS", 10)))
 
 
 @dataclasses.dataclass
@@ -304,7 +328,7 @@ async def graph_node_to_chunk(kb_id, embd_mdl, ent_name, meta, chunks):
         "entity_kwd": ent_name,
         "knowledge_graph_kwd": "entity",
         "entity_type_kwd": meta["entity_type"],
-        "content_with_weight": json.dumps(meta, ensure_ascii=False),
+        "content_with_weight": json.dumps(meta, ensure_ascii=False, cls=NumpyEncoder),
         "content_ltks": rag_tokenizer.tokenize(meta["description"]),
         "source_id": meta["source_id"],
         "kb_id": kb_id,
@@ -355,7 +379,7 @@ async def graph_edge_to_chunk(kb_id, embd_mdl, from_ent_name, to_ent_name, meta,
         "from_entity_kwd": from_ent_name,
         "to_entity_kwd": to_ent_name,
         "knowledge_graph_kwd": "relation",
-        "content_with_weight": json.dumps(meta, ensure_ascii=False),
+        "content_with_weight": json.dumps(meta, ensure_ascii=False, cls=NumpyEncoder),
         "content_ltks": rag_tokenizer.tokenize(meta["description"]),
         "important_kwd": meta["keywords"],
         "source_id": meta["source_id"],
@@ -383,7 +407,34 @@ async def graph_edge_to_chunk(kb_id, embd_mdl, from_ent_name, to_ent_name, meta,
     chunks.append(chunk)
 
 
+def does_graph_contains_in_oss(doc_id: str) -> bool:
+    from graphrag.cugraph.storage import get_pending_subgraph_path, get_mount_path
+    
+    mount_path = get_mount_path()
+    
+    # 1. Check pending
+    pending_path = get_pending_subgraph_path(doc_id)
+    if pending_path.exists() and any(pending_path.iterdir()):
+        return True
+    
+    # 2. Check archives in all versions
+    graph_root = Path(mount_path) / "graph"
+    if graph_root.exists():
+        for version_dir in graph_root.iterdir():
+            if version_dir.is_dir():
+                archived_doc_path = version_dir / "archived_subgraphs" / doc_id
+                if archived_doc_path.exists() and any(archived_doc_path.iterdir()):
+                    return True
+    
+    return False
+
+
 async def does_graph_contains(tenant_id, kb_id, doc_id):
+    # cuGraph Integration: Check GDB if enabled
+    if os.getenv("CuGraphEnabled", "").lower() == "true":
+        return await asyncio.to_thread(does_graph_contains_in_oss, doc_id)
+    
+    # Original ElasticSearch logic
     # Get doc_ids of graph
     fields = ["source_id"]
     condition = {
@@ -493,7 +544,7 @@ async def set_graph(tenant_id: str, kb_id: str, embd_mdl, graph: nx.Graph, chang
     chunks = [
         {
             "id": get_uuid(),
-            "content_with_weight": json.dumps(nx.node_link_data(graph, edges="edges"), ensure_ascii=False),
+            "content_with_weight": json.dumps(nx.node_link_data(graph, edges="edges"), ensure_ascii=False, cls=NumpyEncoder),
             "knowledge_graph_kwd": "graph",
             "kb_id": kb_id,
             "source_id": graph.graph.get("source_id", []),
@@ -511,7 +562,7 @@ async def set_graph(tenant_id: str, kb_id: str, embd_mdl, graph: nx.Graph, chang
         chunks.append(
             {
                 "id": get_uuid(),
-                "content_with_weight": json.dumps(nx.node_link_data(subgraph, edges="edges"), ensure_ascii=False),
+                "content_with_weight": json.dumps(nx.node_link_data(subgraph, edges="edges"), ensure_ascii=False, cls=NumpyEncoder),
                 "knowledge_graph_kwd": "subgraph",
                 "kb_id": kb_id,
                 "source_id": [source],
@@ -582,6 +633,35 @@ async def set_graph(tenant_id: str, kb_id: str, embd_mdl, graph: nx.Graph, chang
     now = asyncio.get_running_loop().time()
     if callback:
         callback(msg=f"set_graph added/updated {len(change.added_updated_nodes)} nodes and {len(change.added_updated_edges)} edges from index in {now - start:.2f}s.")
+    
+    # cuGraph Integration: Sync to GDB if enabled
+    if os.getenv("CuGraphEnabled", "").lower() == "true":
+        try:
+            from graphrag.cugraph.gdb_client import get_gdb_client
+            gdb = get_gdb_client()
+            if gdb:
+                # Batch write nodes to GDB
+                nodes_data = [
+                    {"id": n, "properties": dict(graph.nodes[n])}
+                    for n in change.added_updated_nodes
+                ]
+                await gdb.batch_write_nodes(nodes_data, batch_size=500)
+                
+                # Batch write edges to GDB
+                edges_data = []
+                for s, t in change.added_updated_edges:
+                    edge_attrs = graph.get_edge_data(s, t)
+                    if edge_attrs:
+                        edges_data.append({"source": s, "target": t, "properties": dict(edge_attrs)})
+                await gdb.batch_write_edges(edges_data, batch_size=500)
+                
+                # Write SOURCE_FROM edges for Document Node pattern
+                await gdb.sync_document_links(graph)
+                
+                if callback:
+                    callback(msg=f"Synced {len(nodes_data)} nodes, {len(edges_data)} edges to GDB")
+        except Exception as e:
+            logging.error(f"GDB sync failed: {e}")
 
 
 def is_continuous_subsequence(subseq, seq):

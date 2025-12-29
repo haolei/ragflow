@@ -488,6 +488,16 @@ def list_docs(dataset_id, tenant_id):
           type: string
         required: false
         description: Filter by document run status. Supports both numeric ("0", "1", "2", "3", "4") and text formats ("UNSTART", "RUNNING", "CANCEL", "DONE", "FAIL").
+      - in: query
+        name: graph_merge_status
+        type: string
+        required: false
+        description: Filter by graph merge status.
+      - in: query
+        name: graphrag_status
+        type: string
+        required: false
+        description: Filter by graphrag status.
       - in: header
         name: Authorization
         type: string
@@ -552,6 +562,8 @@ def list_docs(dataset_id, tenant_id):
     run_status           = q.getlist("run")
     create_time_from     = int(q.get("create_time_from", 0))
     create_time_to       = int(q.get("create_time_to", 0))
+    graph_merge_status   = q.get("graph_merge_status")
+    graphrag_status      = q.get("graphrag_status")
     metadata_condition_raw = q.get("metadata_condition")
     metadata_condition = {}
     if metadata_condition_raw:
@@ -574,7 +586,8 @@ def list_docs(dataset_id, tenant_id):
             return get_result(data={"total": 0, "docs": []})
 
     docs, total = DocumentService.get_list(
-        dataset_id, page, page_size, orderby, desc, keywords, document_id, name, suffix, run_status_converted, doc_ids_filter
+        dataset_id, page, page_size, orderby, desc, keywords, document_id, name, suffix, run_status_converted, doc_ids_filter,
+        graph_merge_status=graph_merge_status, graphrag_status=graphrag_status
     )
 
     # time range filter (0 means no bound)

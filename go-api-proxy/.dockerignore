@@ -1,0 +1,45 @@
+# Git and version control
+.git
+.gitignore
+.gitattributes
+
+# Documentation
+*.md
+README*
+LICENSE
+docs/
+
+# Tests and development
+*_test.go
+integration_test.go
+test/
+coverage/
+*.prof
+
+# Build artifacts
+bin/
+dist/
+*.exe
+*.dll
+*.so
+*.dylib
+
+# Development files
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Logs and temporary files
+*.log
+tmp/
+temp/
+
+# Environment files (should be mounted at runtime)
+.env
+.env.*
+
+# OS files
+.DS_Store
+Thumbs.db
